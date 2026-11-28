@@ -156,6 +156,7 @@ export const FlowkeyHomeView: React.FC<FlowkeyHomeViewProps> = ({
   }
 
   const quickSearchTags = [
+    { label: 'Champagne Coast', query: 'champagne' },
     { label: 'HTTYD Test Drive', query: 'dragon' },
     { label: 'Chopin Ballade 1', query: 'ballade' },
     { label: "French Child's Song", query: 'behr' },
@@ -245,6 +246,7 @@ export const FlowkeyHomeView: React.FC<FlowkeyHomeViewProps> = ({
   const spotlightPieces = useMemo(() => {
     return catalog.filter((p) =>
       [
+        'blood-orange-champagne-coast',
         'httyd-test-drive',
         'chopin-ballade-1',
         'franz-behr-french-childs-song',
@@ -296,6 +298,7 @@ export const FlowkeyHomeView: React.FC<FlowkeyHomeViewProps> = ({
       }
       if (selectedGenre === 'contemporary') {
         return (
+          p.id === 'blood-orange-champagne-coast' ||
           p.id === 'river-flows-in-you' ||
           p.id === 'dj-okawari-flower-dance' ||
           p.id === 'sia-snowman' ||

@@ -1,10 +1,68 @@
 import { Midi } from '@tonejs/midi'
 import type { Piece, NoteEvent, PedalEvent, MasterclassAnnotation } from '../types/music'
 
-const PITCH_NAMES = ['C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B']
+const SHARP_PITCH_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B']
+const FLAT_PITCH_NAMES = ['C', 'Db', 'D', 'Eb', 'E', 'F', 'Gb', 'G', 'Ab', 'A', 'Bb', 'B']
 
-function midiToAccurateNoteName(midi: number): string {
-  const pitch = PITCH_NAMES[midi % 12]
+function detectKeyFromMidi(midi: Midi): { keyLabel: string; preferFlats: boolean } {
+  const ks = midi.header.keySignatures?.[0]
+  if (ks && ks.key) {
+    const scale = (ks.scale || 'major').toLowerCase() === 'minor' ? 'minor' : 'Major'
+    const label = `${ks.key} ${scale}`
+    const kLow = label.toLowerCase()
+    const preferFlats =
+      kLow.includes('b ') ||
+      kLow.includes('f major') ||
+      kLow.includes('d minor') ||
+      kLow.includes('g minor') ||
+      kLow.includes('c minor') ||
+      kLow.includes('f minor')
+    return { keyLabel: label, preferFlats }
+  }
+  // Fallback pitch-class heuristic if MIDI omits key signature meta-event
+  const counts = Array(12).fill(0)
+  midi.tracks.forEach((t) => t.notes.forEach((n) => counts[((n.midi % 12) + 12) % 12]++))
+  const flatCandidates = [
+    { label: 'F Major', pcs: [5, 7, 9, 10, 0, 2, 4], flats: true },
+    { label: 'Bb Major', pcs: [10, 0, 2, 3, 5, 7, 9], flats: true },
+    { label: 'Eb Major', pcs: [3, 5, 7, 8, 10, 0, 2], flats: true },
+    { label: 'Ab Major', pcs: [8, 10, 0, 1, 3, 5, 7], flats: true },
+    { label: 'C Major', pcs: [0, 2, 4, 5, 7, 9, 11], flats: false },
+    { label: 'G Major', pcs: [7, 9, 11, 0, 2, 4, 6], flats: false },
+    { label: 'D Major', pcs: [2, 4, 6, 7, 9, 11, 1], flats: false },
+    { label: 'A Major', pcs: [9, 11, 1, 2, 4, 6, 8], flats: false },
+    { label: 'E Major', pcs: [4, 6, 8, 9, 11, 1, 3], flats: false },
+  ]
+  let best = flatCandidates[4]
+  let bestScore = -1
+  for (const cand of flatCandidates) {
+    const score = cand.pcs.reduce((sum, pc) => sum + counts[pc], 0)
+    if (score > bestScore) {
+      bestScore = score
+      best = cand
+    }
+  }
+  return { keyLabel: best.label, preferFlats: best.flats }
+}
+
+function quantizeDurationBeats(rawBeats: number): number {
+  const candidates = [0.125, 0.1667, 0.25, 0.3333, 0.375, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0]
+  const adj = Math.max(0.1, rawBeats * 1.05)
+  let best = 0.5
+  let bestErr = Infinity
+  for (const c of candidates) {
+    const err = Math.abs(adj - c) / c
+    if (err < bestErr) {
+      bestErr = err
+      best = c
+    }
+  }
+  return best
+}
+
+function midiToAccurateNoteName(midi: number, preferFlats = false): string {
+  const table = preferFlats ? FLAT_PITCH_NAMES : SHARP_PITCH_NAMES
+  const pitch = table[((midi % 12) + 12) % 12]
   const octave = Math.floor(midi / 12) - 1
   return `${pitch}${octave}`
 }
@@ -60,6 +118,19 @@ export class FileImportPipeline {
       }
     }
 
+    const { keyLabel, preferFlats } = detectKeyFromMidi(midi)
+    const primaryTs: [number, number] = [
+      timeSigs[0].timeSignature[0] || 4,
+      timeSigs[0].timeSignature[1] || 4,
+    ]
+    const timeSignatureChanges =
+      timeSigs.length > 1
+        ? timeSigs.map((ts) => ({
+            measure: getMeasureAndBeat(ts.ticks).measure,
+            timeSignature: [ts.timeSignature[0] || 4, ts.timeSignature[1] || 4] as [number, number],
+          }))
+        : undefined
+
     let noteIdCounter = 1
     midi.tracks.forEach((track, trackIdx) => {
       const trackName = (track.name || '').toLowerCase()
@@ -73,13 +144,15 @@ export class FileImportPipeline {
       track.notes.forEach((n) => {
         const hand = midi.tracks.length === 1 ? (n.midi < 60 ? 'left' : 'right') : defaultHand
         const mb = getMeasureAndBeat(n.ticks)
+        const durationBeats = quantizeDurationBeats(n.durationTicks / ppq)
 
         notes.push({
           id: `imp-${noteIdCounter++}`,
           midi: n.midi,
-          noteName: midiToAccurateNoteName(n.midi),
+          noteName: midiToAccurateNoteName(n.midi, preferFlats),
           startTime: parseFloat(n.time.toFixed(3)),
-          duration: Math.max(0.1, parseFloat(n.duration.toFixed(3))),
+          duration: Math.max(0.08, parseFloat(n.duration.toFixed(3))),
+          durationBeats,
           hand,
           measure: mb.measure,
           beat: mb.beat,
@@ -87,17 +160,21 @@ export class FileImportPipeline {
         })
       })
 
-      const cc64List = track.controlChanges[64] || []
+      const cc64List = [...(track.controlChanges[64] || [])].sort((a, b) => a.ticks - b.ticks)
+      let activeDown: (typeof cc64List)[number] | null = null
       cc64List.forEach((cc) => {
-        if (cc.value > 0.3) {
-          const mb = getMeasureAndBeat(cc.ticks)
+        if (cc.value >= 0.4 && !activeDown) {
+          activeDown = cc
+        } else if (cc.value < 0.4 && activeDown) {
+          const mb = getMeasureAndBeat(activeDown.ticks)
           pedalEvents.push({
-            startTime: parseFloat(cc.time.toFixed(3)),
-            duration: 1.8,
-            depth: Math.round(cc.value * 127),
-            type: cc.value > 0.7 ? 'sustain' : 'half',
+            startTime: parseFloat(activeDown.time.toFixed(3)),
+            duration: Math.max(0.25, parseFloat((cc.time - activeDown.time).toFixed(3))),
+            depth: Math.round(activeDown.value * 127),
+            type: activeDown.value > 0.7 ? 'sustain' : 'half',
             measure: mb.measure,
           })
+          activeDown = null
         }
       })
     })
@@ -140,8 +217,9 @@ export class FileImportPipeline {
       id: `imported-${Date.now()}`,
       title: cleanTitle,
       composer: 'Custom Score',
-      key: 'Detected',
-      timeSignature: [4, 4],
+      key: keyLabel,
+      timeSignature: primaryTs,
+      timeSignatureChanges,
       tempoBpm: bpm,
       duration: parseFloat(duration.toFixed(2)),
       notes,

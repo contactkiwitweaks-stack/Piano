@@ -22,9 +22,32 @@ import chopinLisztSorrowScore from '../data/scores/chopin-liszt-sorrow.json'
 import queenBohemianScore from '../data/scores/queen-bohemian-rhapsody.json'
 import franzBehrFrenchChildsSongScore from '../data/scores/franz-behr-french-childs-song.json'
 import httydTestDriveScore from '../data/scores/httyd-test-drive.json'
+import champagneCoastScore from '../data/scores/blood-orange-champagne-coast.json'
 
 export class LibraryRepository {
   private static catalog: LibraryPieceSummary[] = [
+    {
+      id: 'blood-orange-champagne-coast',
+      title: 'Champagne Coast',
+      composer: 'Blood Orange (Arr. S. Kong)',
+      opus: 'Coastal Grooves (2011)',
+      difficulty: 4,
+      key: 'A Major',
+      period: 'Contemporary',
+      durationSeconds: 148,
+      coverColor: 'from-amber-600 via-purple-950 to-zinc-950',
+      coverImage: '/images/covers/blood-orange-champagne-coast.svg',
+      badge: 'Indie Classic MIDI',
+      quote: 'Dreamy indie-synth piano transcription of Blood Orange’s Champagne Coast: hypnotic A Major bass groove, syncopated vocal melody, and lush pedal harmonies.',
+      availableEditions: [
+        {
+          id: 'urtext',
+          name: 'S. Kong Concert Piano Arrangement',
+          year: '2011 / Full MIDI Score',
+          description: 'Complete 74-measure transcription parsed directly from your Champagne Coast MIDI: authentic A Major key signature, 30 real CC64 pedal spans, and expressive syncopated phrasing.',
+        },
+      ],
+    },
     {
       id: 'httyd-test-drive',
       title: 'Test Drive (How to Train Your Dragon)',
@@ -273,7 +296,7 @@ export class LibraryRepository {
       composer: 'Kensuke Ushio (Arr. Henry Garcia)',
       opus: '2022 (Chainsaw Man OST)',
       difficulty: 2,
-      key: 'A minor',
+      key: 'F minor',
       period: 'Contemporary',
       durationSeconds: 52,
       coverColor: 'from-blue-600 via-slate-900 to-zinc-950',
@@ -295,7 +318,7 @@ export class LibraryRepository {
       composer: 'Goose house',
       opus: '2014 (Shigatsu wa Kimi no Uso)',
       difficulty: 4,
-      key: 'E Major',
+      key: 'A Major',
       period: 'Contemporary',
       durationSeconds: 94,
       coverColor: 'from-pink-500 via-rose-950 to-zinc-950',
@@ -878,6 +901,9 @@ export class LibraryRepository {
     }
     if (pieceId === 'httyd-test-drive') {
       return httydTestDriveScore as unknown as Piece
+    }
+    if (pieceId === 'blood-orange-champagne-coast') {
+      return champagneCoastScore as unknown as Piece
     }
 
     // 1. Try loading complete pre-parsed canonical JSON score

@@ -245,7 +245,7 @@ export class AcousticNoteRecognizer {
         if (now > expireTime && !confirmedMidis.has(midi)) {
           this.activeMidis.delete(midi)
           this.noteHoldTimers.delete(midi)
-          MidiManager.getInstance().simulateNoteOff(midi)
+          MidiManager.getInstance().simulateNoteOff(midi, 0, 'acoustic-mic')
         }
       })
     } else {
@@ -256,7 +256,7 @@ export class AcousticNoteRecognizer {
         if (now > expireTime) {
           this.activeMidis.delete(midi)
           this.noteHoldTimers.delete(midi)
-          MidiManager.getInstance().simulateNoteOff(midi)
+          MidiManager.getInstance().simulateNoteOff(midi, 0, 'acoustic-mic')
         }
       })
     }

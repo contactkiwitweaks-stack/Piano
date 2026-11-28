@@ -55,13 +55,6 @@ interface RhythmTarget {
   beatsLabel: string
 }
 
-// Canonical SMuFL vector paths (renders identically crisp on iPhone Safari & Desktop — never missing glyph boxes!)
-const G_CLEF_PATH =
-  'M12.4,56.7 C11.5,57.8 9.9,58.5 8.4,58.3 C6.1,58.0 4.3,56.0 4.3,53.7 C4.3,51.3 6.0,49.4 8.4,49.4 C9.7,49.4 11.0,50.1 11.7,51.1 L11.9,46.8 C10.1,44.9 8.2,42.5 6.7,39.7 C4.8,36.1 3.8,32.3 3.8,28.4 C3.8,21.5 6.6,15.1 11.5,9.8 C14.3,6.8 17.5,4.3 20.8,2.5 L21.6,2.1 L21.7,3.0 C21.4,7.8 20.5,14.6 19.3,21.5 C21.5,19.3 24.1,18.0 27.0,18.0 C31.6,18.0 35.5,21.8 35.5,27.1 C35.5,33.0 30.8,38.0 24.5,38.0 C20.6,38.0 17.2,36.0 15.3,32.8 L14.7,40.1 C16.0,42.3 17.7,44.9 19.5,47.2 C21.5,49.7 23.3,52.8 23.3,56.4 C23.3,62.2 18.5,66.8 12.5,66.8 C7.0,66.8 2.5,62.8 2.0,57.3 L4.6,57.1 C5.0,61.1 8.3,64.2 12.5,64.2 C16.9,64.2 20.6,60.8 20.6,56.4 C20.6,53.4 19.2,50.8 17.5,48.6 C16.1,46.8 14.6,44.7 13.4,42.6 L12.4,56.7 Z M15.1,28.3 C16.5,32.2 19.8,35.4 24.0,35.4 C28.8,35.4 32.7,31.4 32.7,27.0 C32.7,22.9 29.5,19.9 25.8,19.9 C23.1,19.9 20.7,21.2 18.9,23.3 C17.8,24.6 16.9,26.2 15.1,28.3 Z'
-
-const F_CLEF_PATH =
-  'M4.2,8.5 C4.2,4.8 7.3,1.8 11.2,1.8 C15.0,1.8 18.1,4.7 18.3,8.4 C18.3,8.7 18.3,9.0 18.3,9.3 C18.3,15.6 13.9,22.8 5.6,30.0 L4.2,28.5 C10.9,22.6 14.8,16.5 15.1,11.5 C14.0,12.7 12.5,13.4 10.8,13.4 C7.1,13.4 4.2,10.6 4.2,8.5 Z M22.5,5.8 C22.5,4.3 23.7,3.1 25.2,3.1 C26.7,3.1 27.9,4.3 27.9,5.8 C27.9,7.3 26.7,8.5 25.2,8.5 C23.7,8.5 22.5,7.3 22.5,5.8 Z M22.5,15.2 C22.5,13.7 23.7,12.5 25.2,12.5 C26.7,12.5 27.9,13.7 27.9,15.2 C27.9,16.7 26.7,17.9 25.2,17.9 C23.7,17.9 22.5,16.7 22.5,15.2 Z'
-
 const QUARTER_REST_PATH =
   'M -3.5 -16 L 4.5 -6.5 C 0.6 -2.2 -3.8 1.2 -3.8 4.4 C -3.8 7.6 0.8 9.6 3.6 11.8 C 0.2 10.5 -4.4 11.8 -4.4 15.0 C -4.4 17.8 -1.8 20.0 1.2 21.2 L 0.2 22.6 C -4.8 20.8 -7.8 17.2 -7.8 13.4 C -7.8 9.4 -4.0 7.2 -0.6 7.6 L -6.4 0.4 C -2.2 -3.4 1.2 -6.8 1.2 -10.2 C 1.2 -12.4 -0.6 -14.4 -4.2 -15.4 Z'
 
@@ -721,8 +714,15 @@ export const NoteReadingTrainer: React.FC<NoteReadingTrainerProps> = ({ language
         }`}
       >
         <svg viewBox="0 0 420 245" preserveAspectRatio="xMidYMid meet" className="w-full max-w-md h-56 sm:h-64 overflow-visible">
-          {/* Grand Staff Brace & Vertical Bar */}
-          <line x1="36" y1={trebleTopY} x2="36" y2={bassTopY + staffHeight} stroke="#a1a1aa" strokeWidth="2" />
+          {/* Grand Staff Vertical Bar (clamped cleanly to treble staff in Rhythm mode!) */}
+          <line
+            x1="36"
+            y1={trebleTopY}
+            x2="36"
+            y2={mode === 'rhythm' ? trebleBottomY : bassTopY + staffHeight}
+            stroke="#a1a1aa"
+            strokeWidth="2"
+          />
           {[0, 1, 2, 3, 4].map((i) => (
             <React.Fragment key={`st-${i}`}>
               <line x1="36" y1={trebleTopY + i * lineSpacing} x2="386" y2={trebleTopY + i * lineSpacing} stroke="#52525b" strokeWidth="1.3" />
@@ -732,13 +732,30 @@ export const NoteReadingTrainer: React.FC<NoteReadingTrainerProps> = ({ language
             </React.Fragment>
           ))}
 
-          {/* Crisp SMuFL Vector Clefs (Zero iOS missing-glyph boxes!) */}
-          <g transform={`translate(42, ${trebleTopY - 38}) scale(1.22)`} fill="#e4e4e7">
-            <path d={G_CLEF_PATH} />
+          {/* Calibrated Canonical Treble (G) Clef — Spiral dead-centered on Line 2 (G4 = trebleTopY + 36) */}
+          <g transform={`translate(42, ${trebleTopY}) scale(1.3333)`} fill="none" stroke="#e4e4e7" strokeLinecap="round" strokeLinejoin="round">
+            <path
+              d="M 13.5 44.5 C 13.5 47.2 10.2 48.2 8.2 46.8 C 6.4 45.4 6.6 42.6 8.8 41.8 C 10.7 41.2 12.2 42.5 11.8 44.2 C 11.5 45.2 10.4 45.5 9.8 44.8"
+              fill="#e4e4e7"
+              stroke="none"
+            />
+            <path
+              d="M 13.3 45.2 C 15.8 44.6 17.2 41.8 16.6 37.8 L 12.2 4.5 C 11.4 -2.8 13.2 -12.8 17.6 -15.5 C 20.8 -13.0 21.8 -5.4 18.6 2.8 C 15.4 10.8 5.2 17.6 5.2 26.8 C 5.2 33.4 10.4 36.8 16.4 36.6 C 22.6 36.4 26.2 31.6 25.4 26.2 C 24.6 21.2 20.2 18.6 15.8 19.8 C 11.6 21.0 10.2 25.2 12.2 28.8 C 13.6 31.2 16.6 31.6 18.0 30.2"
+              strokeWidth="2.3"
+            />
+            <path
+              d="M 17.8 -14.8 C 20.6 -11.4 20.8 -4.0 17.5 3.6 C 14.2 11.0 5.6 18.0 5.6 26.4"
+              strokeWidth="3.0"
+            />
           </g>
+
+          {/* Calibrated Canonical Bass (F) Clef — Bulb on Line 4 (F3), dots in Space 4 & Space 3 */}
           {mode !== 'rhythm' && (
-            <g transform={`translate(43, ${bassTopY + 7}) scale(1.28)`} fill="#e4e4e7">
-              <path d={F_CLEF_PATH} />
+            <g transform={`translate(43, ${bassTopY}) scale(1.3333)`} fill="#e4e4e7">
+              <circle cx="8.2" cy="9.2" r="3.4" />
+              <path d="M 5.4 9.0 C 5.2 3.2 9.4 0.2 14.0 0.4 C 19.6 0.6 22.4 5.2 22.0 11.2 C 21.4 18.8 14.8 25.8 5.6 31.0 L 4.6 29.4 C 12.6 24.2 17.8 17.8 18.2 11.2 C 18.4 6.2 16.0 3.0 12.6 3.0 C 9.6 3.0 7.8 5.2 8.2 8.2 Z" />
+              <circle cx="26.2" cy="4.5" r="2.0" />
+              <circle cx="26.2" cy="13.5" r="2.0" />
             </g>
           )}
 

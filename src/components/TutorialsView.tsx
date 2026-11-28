@@ -158,6 +158,56 @@ export const TutorialsView: React.FC<TutorialsViewProps> = ({
       ]
     }
 
+    if (piece.id !== 'chopin-ballade-1') {
+      const pieceMaxM = Math.max(1, ...piece.notes.map((n) => n.measure || 1))
+      const pieceSections =
+        piece.sections && piece.sections.length > 0
+          ? piece.sections
+          : [
+              {
+                id: 'auto-sec-1',
+                title: language === 'de' ? `Hauptthema (Takte 1–${Math.min(pieceMaxM, 12)})` : `Main Theme (M. 1–${Math.min(pieceMaxM, 12)})`,
+                startMeasure: 1,
+                endMeasure: Math.min(pieceMaxM, 12),
+                startTime: 0,
+                endTime: piece.duration / 2,
+                tempoSuggestion: `${piece.tempoBpm || 90} BPM`,
+                character: language === 'de' ? 'Gesangliche Phrasierung & sichere Klangbalance' : 'Cantabile phrasing & balanced hand voicing',
+              },
+            ]
+
+      return pieceSections.slice(0, 4).map((sec, idx) => ({
+        id: `auto-tut-${piece.id}-${idx}`,
+        chapterNumber: idx + 1,
+        title: sec.title,
+        subtitle: sec.character || `${piece.title} • ${sec.tempoSuggestion}`,
+        measureRange: [
+          Math.max(1, Math.min(pieceMaxM, sec.startMeasure)),
+          Math.max(1, Math.min(pieceMaxM, sec.endMeasure)),
+        ] as [number, number],
+        tempoRecommendation: idx === 0 ? 0.75 : 0.85,
+        youtubeTimestampUrl: `https://www.youtube.com/results?search_query=${encodeURIComponent(`${piece.composer} ${piece.title} piano tutorial`)}`,
+        videoTimestampText: `M. ${sec.startMeasure}–${sec.endMeasure}`,
+        focusArea:
+          language === 'de'
+            ? `Saubere Handkoordination und klare Melodieführung in ${piece.key || 'Originaltonart'}`
+            : `Clean hand coordination and clear soprano voicing in ${piece.key || 'original key'}`,
+        pedalTip:
+          language === 'de'
+            ? 'Nach-Pedalisieren direkt nach jedem Basswechsel; Halbpedal (CC64 40–75) bei dichten Harmonien.'
+            : 'Use syncopated pedaling right after each bass harmonic shift; half-pedal (CC64 40–75) in dense harmonies.',
+        wristGuidance:
+          language === 'de'
+            ? 'Lockeres Handgelenk mit ruhiger Armgewichts-Übertragung — keine verkrampften Finger.'
+            : 'Supple wrist with calm forearm weight transfer — avoid rigid finger tension.',
+        commonPitfall:
+          language === 'de'
+            ? 'Zu früh im Originaltempo starten — erst 75% im Wait-Modus festigen, dann steigern.'
+            : 'Jumping straight to full tempo — lock in accuracy at 75% Wait Mode first.',
+        badge: idx % 2 === 0 ? 'pedagogy' : 'technique',
+      }))
+    }
+
     return [
       {
         id: 'lesson-1',
@@ -220,10 +270,10 @@ export const TutorialsView: React.FC<TutorialsViewProps> = ({
         badge: 'technique',
       },
     ]
-  }, [piece.id, language])
+  }, [piece, language])
 
   return (
-    <div className="w-full h-full flex flex-col bg-zinc-950 text-zinc-100 p-3 sm:p-5 overflow-y-auto select-none">
+    <div className="w-full h-full bg-zinc-950 text-zinc-100 p-3 sm:p-5 overflow-y-auto touch-pan-y select-none">
       {/* Header Banner */}
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 pb-4 border-b border-zinc-800">
         <div className="flex items-center gap-3">
@@ -270,23 +320,33 @@ export const TutorialsView: React.FC<TutorialsViewProps> = ({
         </div>
       </div>
 
-      {/* Video Masterclass Direct Link Banner */}
+      {/* Dynamic Piece-Aware Video Masterclass Reference Banner */}
       <div className="my-4 p-4 rounded-2xl bg-gradient-to-r from-amber-950/30 via-zinc-900 to-zinc-900 border border-amber-500/30 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
         <div className="space-y-1">
           <div className="flex items-center gap-2 text-xs font-bold text-amber-400">
             <Volume2 className="w-4 h-4 text-amber-400" />
-            <span>YouTube Masterclass Reference</span>
+            <span>{language === 'de' ? 'YouTube Meisterkurs-Referenz' : 'YouTube Masterclass Reference'}</span>
           </div>
           <p className="text-xs text-zinc-300">
-            Chopin Ballade No. 1 in G minor Op. 23 - Master Pedagogy, Transition Analysis & Pedal Timing
+            {piece.id === 'chopin-ballade-1'
+              ? 'Chopin Ballade No. 1 in G minor Op. 23 — Master Pedagogy, Transition Analysis & Pedal Timing'
+              : `${piece.title} (${piece.composer}) — ${
+                  language === 'de'
+                    ? 'Klavier-Interpretation, Fingersatz & Pedal-Analyse'
+                    : 'Piano Interpretation, Fingering & Pedaling Analysis'
+                }`}
           </p>
         </div>
 
         <a
-          href="https://www.youtube.com/watch?v=gYUa-2L7ryY"
+          href={
+            piece.id === 'chopin-ballade-1'
+              ? 'https://www.youtube.com/watch?v=gYUa-2L7ryY'
+              : `https://www.youtube.com/results?search_query=${encodeURIComponent(`${piece.composer} ${piece.title} piano tutorial`)}`
+          }
           target="_blank"
           rel="noopener noreferrer"
-          className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-zinc-950 text-xs font-bold flex items-center gap-1.5 shadow-md active:scale-95 transition-all"
+          className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-zinc-950 text-xs font-bold flex items-center gap-1.5 shadow-md active:scale-95 transition-all flex-shrink-0"
         >
           <ExternalLink className="w-3.5 h-3.5" />
           <span>{t.watchVideo}</span>

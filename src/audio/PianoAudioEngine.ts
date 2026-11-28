@@ -230,6 +230,9 @@ export class PianoAudioEngine {
   }
 
   private async recreateAudioGraph() {
+    const prevReverb = this.reverbMode
+    const prevMuted = this.isMuted
+    const prevUnaCorda = this.isUnaCorda
     try {
       if (this.ctx) {
         this.ctx.close().catch(() => {})
@@ -246,6 +249,21 @@ export class PianoAudioEngine {
     this.masterLimiter = null
     this.isIrLoaded = false
     this.init()
+    if (this.ctx) {
+      try {
+        if ((this.ctx as AudioContext).state !== 'running') {
+          await (this.ctx as AudioContext).resume()
+        }
+      } catch {}
+    }
+    this.setReverbMode(prevReverb)
+    this.isMuted = prevMuted
+    const rebuiltGain = this.masterGain as GainNode | null
+    const rebuiltCtx = this.ctx as AudioContext | null
+    if (prevMuted && rebuiltGain && rebuiltCtx) {
+      rebuiltGain.gain.setValueAtTime(0, rebuiltCtx.currentTime)
+    }
+    if (prevUnaCorda) this.setSoftPedal(127)
   }
 
   /**

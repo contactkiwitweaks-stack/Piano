@@ -248,7 +248,7 @@ export const AudioSettingsModal: React.FC<AudioSettingsModalProps> = ({
             <div className="grid grid-cols-2 gap-2 text-[11px] font-mono">
               <div className="p-2.5 rounded-xl bg-zinc-900/60 border border-white/5 space-y-1">
                 <div className="text-zinc-500 text-[10px] uppercase">Engine Model</div>
-                <div className="font-semibold text-zinc-200 truncate">{telemetry.engineName}</div>
+                <div className="font-semibold text-zinc-200 leading-tight">{telemetry.engineName}</div>
               </div>
               <div className="p-2.5 rounded-xl bg-zinc-900/60 border border-white/5 space-y-1">
                 <div className="text-zinc-500 text-[10px] uppercase">Decoded Samples</div>
