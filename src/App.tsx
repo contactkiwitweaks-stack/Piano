@@ -1041,7 +1041,15 @@ export function App() {
     }
 
     LibraryRepository.loadPiece(pieceId, editionId).then((loadedPiece) => {
-      skipNextEffectLoadRef.current = true
+      const isSwitchingEditionSamePiece = pieceId === currentPieceId && editionId !== edition
+      const currentMeasBeforeSwitch =
+        isSwitchingEditionSamePiece && piece
+          ? (piece.notes.find((n) => n.startTime >= currentTimeRef.current - 0.05)?.measure ?? startMeasure)
+          : null
+
+      if (pieceId !== currentPieceId || editionId !== edition) {
+        skipNextEffectLoadRef.current = true
+      }
       setPiece(loadedPiece)
       setCurrentPieceId(pieceId)
       setEdition(editionId)
@@ -1073,7 +1081,12 @@ export function App() {
       setCompetitionExamRange(initExamRange)
       competitionExamRangeRef.current = initExamRange
 
-      const targetStartMeas = loopRangeCustom ? loopRangeCustom[0] : parsedStart
+      const targetStartMeas =
+        currentMeasBeforeSwitch && currentMeasBeforeSwitch > 1
+          ? currentMeasBeforeSwitch
+          : loopRangeCustom
+            ? loopRangeCustom[0]
+            : parsedStart
       const startNote = loadedPiece.notes.find((n) => n.measure >= targetStartMeas)
       const initTime = startNote ? startNote.startTime : 0
 

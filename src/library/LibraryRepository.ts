@@ -5,6 +5,7 @@ import type { Piece } from '../types/music'
 import type { MasterEditionId, LibraryPieceSummary } from '../types/edition'
 import { ScoreEngine } from '../engine/ScoreEngine'
 import { SongStorageManager } from './SongStorageManager'
+import { InterpretationEngine } from '../engine/InterpretationEngine'
 import carolOfTheBellsScore from '../data/scores/carol-of-the-bells.json'
 import siaSnowmanScore from '../data/scores/sia-snowman.json'
 import riverFlowsInYouScore from '../data/scores/river-flows-in-you.json'
@@ -51,22 +52,22 @@ export class LibraryRepository {
     {
       id: 'httyd-test-drive',
       title: 'Test Drive (How to Train Your Dragon)',
-      composer: 'John Powell',
-      opus: 'HTTYD OST (2010)',
+      composer: 'John Powell (Arr. Peyton Ashley)',
+      opus: 'HTTYD OST • Solo Piano',
       difficulty: 6,
       key: 'D Major / E Major',
       period: 'Contemporary',
-      durationSeconds: 146,
+      durationSeconds: 139,
       coverColor: 'from-sky-600 via-blue-950 to-zinc-950',
       coverImage: '/images/covers/httyd-test-drive.svg',
-      badge: 'HTTYD Concert MIDI',
-      quote: 'Authentic concert piano transcription of John Powell’s Test Drive: sweeping scale flourishes, heroic flight chords, and triumphant E Major climax.',
+      badge: 'HTTYD Solo Piano',
+      quote: 'Authentic solo piano transcription by Peyton Ashley: rolled D5 launch, heroic 8th-note flight theme, sparkling 16th bariolage, 7/8 bridge, and triumphant 4-sharp E Major finale.',
       availableEditions: [
         {
           id: 'urtext',
-          name: 'Authentic Concert MIDI Edition',
-          year: '2010 / Full MIDI Score',
-          description: 'Complete transcription parsed directly from your Test Drive.mid: full D Major to E Major modulation, sweeping 32nd-note flourishes, and orchestral finale.',
+          name: 'Peyton Ashley Solo Piano Edition',
+          year: '2010 / Exact Solo Score',
+          description: 'Complete 71-measure solo piano score parsed directly from John Powell Arr. Peyton Ashley - Test Drive.mid: rolled chords, 4/4 -> 2/4 -> 7/8 meter shifts, 61 real pedal spans, and E Major modulation at M. 54.',
         },
       ],
     },
@@ -844,6 +845,11 @@ export class LibraryRepository {
   }
 
   public static async loadPiece(pieceId: string, editionId: MasterEditionId = 'urtext'): Promise<Piece> {
+    const basePiece = await this.loadBasePiece(pieceId)
+    return InterpretationEngine.applyEdition(basePiece, editionId)
+  }
+
+  private static async loadBasePiece(pieceId: string): Promise<Piece> {
     // 0. Check custom device-saved pieces first
     const customPiece = SongStorageManager.getSavedPieces().find((p) => p.id === pieceId)
     if (customPiece) {
@@ -915,68 +921,6 @@ export class LibraryRepository {
       if (resp && resp.ok) {
         const fullScore = (await resp.json()) as Piece
         if (fullScore && fullScore.notes && fullScore.notes.length > 0) {
-          if (editionId === 'horowitz' && pieceId === 'chopin-ballade-1') {
-            return {
-              ...fullScore,
-              title: `${fullScore.title} (Horowitz 1968)`,
-              tempoBpm: Math.round(fullScore.tempoBpm * 1.08),
-              notes: fullScore.notes.map((n) => {
-                const isCoda = n.measure >= 208
-                const isClimax = (n.measure >= 126 && n.measure <= 137) || (n.measure >= 242 && n.measure <= 264)
-                const velFactor = isCoda || isClimax ? 1.2 : 1.1
-                return {
-                  ...n,
-                  velocity: Math.min(127, Math.round((n.velocity || 80) * velFactor)),
-                  duration: isCoda && n.hand === 'right' ? Math.max(0.12, n.duration * 0.9) : n.duration,
-                }
-              }),
-            }
-          } else if (editionId === 'zimerman' && pieceId === 'chopin-ballade-1') {
-            return {
-              ...fullScore,
-              title: `${fullScore.title} (Zimerman 1987)`,
-              tempoBpm: Math.round(fullScore.tempoBpm * 0.96),
-              notes: fullScore.notes.map((n) => {
-                const isMelody = n.hand === 'right' && ((n.measure >= 8 && n.measure <= 36) || (n.measure >= 68 && n.measure <= 82))
-                const isAccomp = n.hand === 'left' && ((n.measure >= 8 && n.measure <= 36) || (n.measure >= 68 && n.measure <= 82))
-                const vel = isMelody
-                  ? Math.min(127, Math.round((n.velocity || 75) * 1.18))
-                  : isAccomp
-                  ? Math.max(30, Math.round((n.velocity || 65) * 0.88))
-                  : n.velocity
-                return {
-                  ...n,
-                  velocity: vel,
-                }
-              }),
-              pedalEvents: fullScore.pedalEvents.map((p) => ({
-                ...p,
-                depth: p.type === 'half' ? 52 : Math.min(115, Math.round((p.depth || 100) * 0.9)),
-              })),
-            }
-          } else if (editionId === 'lang-lang' && pieceId === 'chopin-ballade-1') {
-            return {
-              ...fullScore,
-              title: `${fullScore.title} (Lang Lang 2001)`,
-              tempoBpm: Math.round(fullScore.tempoBpm * 1.02),
-              notes: fullScore.notes.map((n) => {
-                const isMelody = n.hand === 'right' && ((n.measure >= 8 && n.measure <= 36) || (n.measure >= 68 && n.measure <= 82))
-                const isCoda = n.measure >= 208
-                let vel = n.velocity || 75
-                if (isMelody) vel = Math.round(vel * 1.22)
-                else if (isCoda) vel = Math.round(vel * 1.15)
-                return {
-                  ...n,
-                  velocity: Math.min(127, Math.max(35, vel)),
-                }
-              }),
-              pedalEvents: fullScore.pedalEvents.map((p) => ({
-                ...p,
-                depth: 127,
-                duration: p.measure >= 8 && p.measure <= 36 ? p.duration * 1.05 : p.duration,
-              })),
-            }
-          }
           return fullScore
         }
       }

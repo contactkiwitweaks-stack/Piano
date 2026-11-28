@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react'
 import type { Piece } from '../types/music'
 import type { MasterEditionId } from '../types/edition'
 import { LibraryRepository } from '../library/LibraryRepository'
+import { getEditionOptionsForPiece } from '../engine/InterpretationEngine'
 import { translations, type LanguageCode } from '../i18n/translations'
 import {
   BookOpen,
@@ -234,9 +235,9 @@ export const LibraryModal: React.FC<LibraryModalProps> = ({
               )}
             </div>
 
-            {/* Editions List */}
+            {/* Editions / Interpretations List (Real piece-aware options powered by InterpretationEngine) */}
             <div className="space-y-2">
-              {activePieceSummary.availableEditions.map((ed) => {
+              {getEditionOptionsForPiece(activePieceSummary.id).map((ed) => {
                 const isSelected = ed.id === selectedEdition
                 return (
                   <div
@@ -259,8 +260,13 @@ export const LibraryModal: React.FC<LibraryModalProps> = ({
                       {isSelected && <Check className="w-4 h-4 text-amber-400" />}
                     </div>
                     <p className="text-[10px] text-zinc-400 mt-1 leading-relaxed">
-                      {ed.description}
+                      {ed.subtitle}
                     </p>
+                    <div className="flex flex-wrap gap-1 mt-1.5">
+                      <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-zinc-950/70 text-sky-300 border border-white/5">{ed.tempoLabel}</span>
+                      <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-zinc-950/70 text-emerald-300 border border-white/5">{ed.pedalStyle}</span>
+                      <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-zinc-950/70 text-amber-300 border border-white/5">{ed.voicingStyle}</span>
+                    </div>
                   </div>
                 )
               })}

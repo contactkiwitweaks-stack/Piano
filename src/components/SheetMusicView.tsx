@@ -1,10 +1,13 @@
 import React, { useRef, useEffect, useMemo, useState, useCallback } from 'react'
-import type { NoteEvent, Piece, PedalEvent } from '../types/music'
+import type { NoteEvent, Piece } from '../types/music'
+import type { MasterEditionId } from '../types/edition'
 import type { LanguageCode } from '../i18n/translations'
+import { getEditionOptionsForPiece } from '../engine/InterpretationEngine'
 import { Moon, Sun, RotateCcw, Layers, Hash, ZoomIn, ZoomOut } from 'lucide-react'
 
 interface SheetMusicViewProps {
   piece: Piece
+  edition?: MasterEditionId
   currentTime: number
   activeNotes?: Map<number, { velocity: number; timestamp: number }>
   expectedNotes?: number[]
@@ -26,6 +29,10 @@ interface SheetMusicViewProps {
 
 type ClefType = 'treble' | 'bass'
 
+interface VisualNoteEvent extends NoteEvent {
+  isTieContinuation?: boolean
+}
+
 interface RhythmShape {
   kind: 'whole' | 'half' | 'quarter' | 'eighth' | 'sixteenth' | 'thirty-second'
   hollow: boolean
@@ -35,8 +42,17 @@ interface RhythmShape {
   beats: number
 }
 
+interface KeySigInfo {
+  keyName: string
+  sharpsCount: number
+  flatsCount: number
+  keySignatureMap: Record<string, '#' | 'b' | ''>
+  preferFlats: boolean
+  keyLower: string
+}
+
 interface PositionedNote {
-  note: NoteEvent
+  note: VisualNoteEvent
   step: number
   y: number
   xOffset: number
@@ -44,6 +60,7 @@ interface PositionedNote {
   accidentalXOffset: number
   rhythm: RhythmShape
   tiedForward: boolean
+  tiedBackward: boolean
 }
 
 interface VoiceCluster {
@@ -64,6 +81,8 @@ interface VoiceCluster {
   highestY: number
   lowestY: number
   isTriplet: boolean
+  isArpeggio: boolean
+  isAccent: boolean
   isExpected: boolean
   isSounding: boolean
   color: string
@@ -82,7 +101,7 @@ interface BeamGroup {
 interface MeasureRest {
   beat: number
   durationBeats: number
-  kind: 'whole' | 'half' | 'quarter' | 'eighth'
+  kind: 'whole' | 'half' | 'quarter' | 'eighth' | 'sixteenth'
   x: number
   hand: 'right' | 'left'
 }
@@ -101,17 +120,68 @@ const PITCH_STEP_MAP: Record<string, number> = {
 const FLAT_PC_SPELLING = ['C', 'Db', 'D', 'Eb', 'E', 'F', 'Gb', 'G', 'Ab', 'A', 'Bb', 'B']
 const SHARP_PC_SPELLING = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B']
 
+function analyzeKeySignature(keyStr: string): KeySigInfo {
+  const k = (keyStr || 'C Major').toLowerCase()
+  let s = 0
+  let f = 0
+
+  if (k.includes('gb maj') || k.includes('eb min') || k.includes('6 flat')) {
+    f = 6
+  } else if (k.includes('db maj') || k.includes('bb min') || k.includes('5 flat')) {
+    f = 5
+  } else if (k.includes('ab maj') || k.includes('f min') || k.includes('4 flat')) {
+    f = 4
+  } else if (k.includes('eb maj') || k.includes('c min') || k.includes('3 flat')) {
+    f = 3
+  } else if (k.includes('bb maj') || k.includes('g min') || k.includes('2 flat')) {
+    f = 2
+  } else if (k.includes('d min') || k.includes('f maj') || k.includes('1 flat')) {
+    f = 1
+  } else if (k.includes('f# maj') || k.includes('d# min') || k.includes('6 sharp')) {
+    s = 6
+  } else if (k.includes('b maj') || k.includes('g# min') || k.includes('5 sharp')) {
+    s = 5
+  } else if (k.includes('c# min') || k.includes('e maj') || k.includes('4 sharp')) {
+    s = 4
+  } else if (k.includes('f# min') || k.includes('a maj') || k.includes('3 sharp')) {
+    s = 3
+  } else if (k.includes('b min') || k.includes('d maj') || k.includes('2 sharp')) {
+    s = 2
+  } else if (k.includes('e min') || k.includes('g maj') || k.includes('1 sharp')) {
+    s = 1
+  }
+
+  const sharpOrder = ['F', 'C', 'G', 'D', 'A', 'E', 'B']
+  const flatOrder = ['B', 'E', 'A', 'D', 'G', 'C', 'F']
+  const map: Record<string, '#' | 'b' | ''> = { C: '', D: '', E: '', F: '', G: '', A: '', B: '' }
+  if (s > 0) {
+    sharpOrder.slice(0, s).forEach((p) => {
+      map[p] = '#'
+    })
+  } else if (f > 0) {
+    flatOrder.slice(0, f).forEach((p) => {
+      map[p] = 'b'
+    })
+  }
+
+  return {
+    keyName: keyStr || 'C Major',
+    sharpsCount: s,
+    flatsCount: f,
+    keySignatureMap: map,
+    preferFlats: f > 0,
+    keyLower: k,
+  }
+}
+
 /**
- * Key-aware pitch parser: respects valid Urtext spellings while automatically correcting
- * MIDI sharp-only enharmonics (e.g. A# -> Bb, D# -> Eb) in flat keys so notes sit on
- * the correct staff lines without walls of bogus accidentals.
+ * Key-aware pitch parser: respects authentic Urtext spellings & explicit chromatic flats/sharps
+ * while automatically correcting sharp-only MIDI artifacts in flat keys.
  */
 function parseNotePitchForKey(
   noteName: string,
   midi: number,
-  keySignatureMap: Record<string, '#' | 'b' | ''>,
-  preferFlats: boolean,
-  keyLower: string
+  ks: KeySigInfo
 ): {
   letter: string
   accidental: '#' | 'b' | ''
@@ -127,28 +197,26 @@ function parseNotePitchForKey(
     const accidental = (match[2] || '') as '#' | 'b' | ''
     const parsedOct = parseInt(match[3], 10)
 
-    // Detect MIDI sharp-only respelling clash in flat keys (e.g. A# in G minor / Bb Major where Bb is in key sig!)
-    if (preferFlats && accidental === '#') {
+    if (ks.preferFlats && accidental === '#') {
       const flatName = FLAT_PC_SPELLING[pc]
       const flatLetter = flatName[0]
       const flatAcc = (flatName[1] || '') as 'b' | ''
-      // Keep authentic leading tones (F# in G minor, C# in D minor, F# in C minor)
       const isLeadingTone =
-        (keyLower.includes('g min') && (pc === 6 || pc === 1)) ||
-        (keyLower.includes('d min') && (pc === 1 || pc === 6 || pc === 8)) ||
-        (keyLower.includes('c min') && pc === 6)
-      if (!isLeadingTone && (keySignatureMap[flatLetter] === 'b' || flatAcc === 'b')) {
+        (ks.keyLower.includes('g min') && (pc === 6 || pc === 1)) ||
+        (ks.keyLower.includes('d min') && (pc === 1 || pc === 6 || pc === 8)) ||
+        (ks.keyLower.includes('c min') && pc === 6)
+      if (!isLeadingTone && (ks.keySignatureMap[flatLetter] === 'b' || flatAcc === 'b')) {
         const step = (octave - 4) * 7 + (PITCH_STEP_MAP[flatLetter] ?? 0)
         return { letter: flatLetter, accidental: flatAcc, octave, step }
       }
     }
 
-    // Detect stray flat spelling in sharp keys (e.g. Eb in E Major / A Major where D# or G# is in key sig)
-    if (!preferFlats && accidental === 'b') {
+    if (!ks.preferFlats && accidental === 'b') {
       const sharpName = SHARP_PC_SPELLING[pc]
       const sharpLetter = sharpName[0]
       const sharpAcc = (sharpName[1] || '') as '#' | ''
-      if (keySignatureMap[sharpLetter] === '#') {
+      // Only rewrite stray flat if that sharp is literally IN the active key signature (preserve deliberate chromatic Bb/Eb!)
+      if (ks.keySignatureMap[sharpLetter] === '#') {
         const step = (octave - 4) * 7 + (PITCH_STEP_MAP[sharpLetter] ?? 0)
         return { letter: sharpLetter, accidental: sharpAcc, octave, step }
       }
@@ -158,7 +226,7 @@ function parseNotePitchForKey(
     return { letter, accidental, octave: parsedOct, step }
   }
 
-  const fallback = preferFlats ? FLAT_PC_SPELLING[pc] : SHARP_PC_SPELLING[pc]
+  const fallback = ks.preferFlats ? FLAT_PC_SPELLING[pc] : SHARP_PC_SPELLING[pc]
   const letter = fallback[0]
   const accidental = (fallback[1] || '') as '#' | 'b' | ''
   const step = (octave - 4) * 7 + (PITCH_STEP_MAP[letter] ?? 0)
@@ -167,8 +235,6 @@ function parseNotePitchForKey(
 
 /**
  * Classify a rhythmic duration in quarter-note beats into textbook musical notation.
- * Supports dotted whole (6/4), whole, dotted half, half, dotted quarter, quarter,
- * dotted 8th, 8th, 16th, and 32nd notes.
  */
 function classifyRhythm(beatsRaw: number): RhythmShape {
   const b = Math.max(0.08, beatsRaw)
@@ -206,15 +272,13 @@ function classifyRhythm(beatsRaw: number): RhythmShape {
 const QUARTER_REST_PATH =
   'M -2.2 -10.5 L 2.8 -4.5 C 0.4 -1.6 -2.5 0.6 -2.5 2.7 C -2.5 4.8 0.6 6.2 2.4 7.7 C 0.2 6.8 -2.8 7.6 -2.8 9.8 C -2.8 11.6 -1.2 13.0 0.8 13.8 L 0.2 14.7 C -3.0 13.6 -5.0 11.3 -5.0 8.8 C -5.0 6.2 -2.6 4.7 -0.4 5.0 L -4.2 0.2 C -1.4 -2.2 0.8 -4.5 0.8 -6.6 C 0.8 -8.0 -0.4 -9.4 -2.8 -10.0 Z'
 
-// Authentic grand staff proportions (in SVG virtual units)
+// Authentic grand staff baseline proportions (in SVG virtual units)
 const SYSTEM_WIDTH = 960
 const LINE_SPACING = 9
 const STAFF_HEIGHT = LINE_SPACING * 4 // 36px (Lines at 0, 9, 18, 27, 36)
 const TREBLE_TOP_Y = 74
 const TREBLE_BOTTOM_Y = TREBLE_TOP_Y + STAFF_HEIGHT // 110px
-const INTER_STAFF_MID_Y = TREBLE_BOTTOM_Y + 26 // 136px (spacious gap for middle-C ledgers & dynamics)
-const BASS_TOP_Y = TREBLE_BOTTOM_Y + 52 // 162px
-const BASS_BOTTOM_Y = BASS_TOP_Y + STAFF_HEIGHT // 198px
+const DEFAULT_INTER_STAFF_GAP = 54 // Expands dynamically per system if low treble / high bass notes enter!
 
 // Textbook key signature diatonic steps (relative to C4 = 0)
 const SHARP_TREBLE_STEPS = [10, 7, 11, 8, 5, 9, 6] // F5, C5, G5, D5, A4, E5, B4
@@ -222,10 +286,6 @@ const SHARP_BASS_STEPS = [-4, -7, -3, -6, -9, -5, -8] // F3, C3, G3, D3, A2, E3,
 const FLAT_TREBLE_STEPS = [6, 9, 5, 8, 4, 7, 3] // B4, E5, A4, D5, G4, C5, F4
 const FLAT_BASS_STEPS = [-8, -5, -9, -6, -10, -7, -11] // B2, E3, A2, D3, G2, C3, F2
 
-/**
- * Calibrated Treble (G) Clef SVG in staff-local coordinates (topY = 0, G4 line = 27, E4 line = 36).
- * Inner spiral wraps dead-center around Line 2 (G4 = y:27), top teardrop rises to y:-15, bottom curl drops to y:46.
- */
 const TrebleClefGlyph: React.FC<{ x: number; topY: number; color: string; scale?: number }> = ({
   x,
   topY,
@@ -233,7 +293,6 @@ const TrebleClefGlyph: React.FC<{ x: number; topY: number; color: string; scale?
   scale = 1,
 }) => (
   <g transform={`translate(${x}, ${topY}) scale(${scale})`} fill="none" stroke={color} strokeLinecap="round" strokeLinejoin="round">
-    {/* Upper teardrop loop & spine passing through G4 (y=27) down to bottom hook (y=46) */}
     <path
       d="M 13.5 44.5 C 13.5 47.2 10.2 48.2 8.2 46.8 C 6.4 45.4 6.6 42.6 8.8 41.8 C 10.7 41.2 12.2 42.5 11.8 44.2 C 11.5 45.2 10.4 45.5 9.8 44.8"
       fill={color}
@@ -243,7 +302,6 @@ const TrebleClefGlyph: React.FC<{ x: number; topY: number; color: string; scale?
       d="M 13.3 45.2 C 15.8 44.6 17.2 41.8 16.6 37.8 L 12.2 4.5 C 11.4 -2.8 13.2 -12.8 17.6 -15.5 C 20.8 -13.0 21.8 -5.4 18.6 2.8 C 15.4 10.8 5.2 17.6 5.2 26.8 C 5.2 33.4 10.4 36.8 16.4 36.6 C 22.6 36.4 26.2 31.6 25.4 26.2 C 24.6 21.2 20.2 18.6 15.8 19.8 C 11.6 21.0 10.2 25.2 12.2 28.8 C 13.6 31.2 16.6 31.6 18.0 30.2"
       strokeWidth="2.35"
     />
-    {/* Accentuated upper-right curve thickness for classic engraving weight */}
     <path
       d="M 17.8 -14.8 C 20.6 -11.4 20.8 -4.0 17.5 3.6 C 14.2 11.0 5.6 18.0 5.6 26.4"
       strokeWidth="3.1"
@@ -251,10 +309,6 @@ const TrebleClefGlyph: React.FC<{ x: number; topY: number; color: string; scale?
   </g>
 )
 
-/**
- * Calibrated Bass (F) Clef SVG in staff-local coordinates (topY = 0, F3 line = 9, G2 line = 36).
- * Bulb centers on Line 4 (y=9) and the two dots sit precisely in Space 4 (y=4.5) and Space 3 (y=13.5).
- */
 const BassClefGlyph: React.FC<{ x: number; topY: number; color: string; scale?: number }> = ({
   x,
   topY,
@@ -263,19 +317,12 @@ const BassClefGlyph: React.FC<{ x: number; topY: number; color: string; scale?: 
 }) => (
   <g transform={`translate(${x}, ${topY}) scale(${scale})`} fill={color}>
     <circle cx="8.2" cy="9.2" r="3.4" />
-    <path
-      d="M 5.4 9.0 C 5.2 3.2 9.4 0.2 14.0 0.4 C 19.6 0.6 22.4 5.2 22.0 11.2 C 21.4 18.8 14.8 25.8 5.6 31.0 L 4.6 29.4 C 12.6 24.2 17.8 17.8 18.2 11.2 C 18.4 6.2 16.0 3.0 12.6 3.0 C 9.6 3.0 7.8 5.2 8.2 8.2 Z"
-    />
-    {/* Dots straddling Line 4 (F3 = y:9) */}
+    <path d="M 5.4 9.0 C 5.2 3.2 9.4 0.2 14.0 0.4 C 19.6 0.6 22.4 5.2 22.0 11.2 C 21.4 18.8 14.8 25.8 5.6 31.0 L 4.6 29.4 C 12.6 24.2 17.8 17.8 18.2 11.2 C 18.4 6.2 16.0 3.0 12.6 3.0 C 9.6 3.0 7.8 5.2 8.2 8.2 Z" />
     <circle cx="26.2" cy="4.5" r="2.0" />
     <circle cx="26.2" cy="13.5" r="2.0" />
   </g>
 )
 
-/**
- * Crisp OS-independent vector accidental glyphs centered exactly at (x, y).
- * Eliminates iOS Safari vs Windows Chrome Unicode font vertical baseline drift!
- */
 const VectorAccidental: React.FC<{
   type: '#' | 'b' | 'n'
   x: number
@@ -307,7 +354,6 @@ const VectorAccidental: React.FC<{
       </g>
     )
   }
-  // Natural (♮)
   return (
     <g transform={`translate(${x}, ${y}) scale(${scale})`} stroke={color} fill="none">
       <line x1="-2.0" y1="-7.4" x2="-2.0" y2="3.2" strokeWidth="1.05" />
@@ -318,8 +364,33 @@ const VectorAccidental: React.FC<{
   )
 }
 
+/**
+ * Vertical wavy arpeggio roll glyph (just like MuseScore/Henle rolled chords!)
+ */
+const ArpeggioSquiggle: React.FC<{ x: number; topY: number; bottomY: number; color: string }> = ({
+  x,
+  topY,
+  bottomY,
+  color,
+}) => {
+  const y0 = topY - 5
+  const y1 = bottomY + 5
+  const segH = 5.8
+  const count = Math.max(3, Math.round((y1 - y0) / segH))
+  const step = (y1 - y0) / count
+  let d = `M ${x} ${y0}`
+  for (let i = 0; i < count; i++) {
+    const cy = y0 + i * step + step * 0.5
+    const ey = y0 + (i + 1) * step
+    const dir = i % 2 === 0 ? -3.0 : 3.0
+    d += ` Q ${x + dir} ${cy} ${x} ${ey}`
+  }
+  return <path d={d} fill="none" stroke={color} strokeWidth="1.85" strokeLinecap="round" />
+}
+
 export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
   piece,
+  edition = 'urtext',
   currentTime,
   activeNotes,
   expectedNotes = [],
@@ -336,7 +407,6 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
 }) => {
   const scrollContainerRef = useRef<HTMLDivElement>(null)
   const [containerWidth, setContainerWidth] = useState<number>(800)
-  // User zoom offset: -1 (larger notes / fewer measures per line) .. +1 (more measures per line)
   const [zoomOffset, setZoomOffset] = useState<number>(0)
 
   const hasFingeringsInPiece = useMemo(
@@ -358,7 +428,6 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
     })
   }, [])
 
-  // Urtext ivory paper vs OLED dark theme
   const [scoreTheme, setScoreTheme] = useState<'ivory' | 'dark'>(() => {
     return (localStorage.getItem('virtuoso_score_theme') as 'ivory' | 'dark') || 'ivory'
   })
@@ -378,7 +447,6 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
   const barlineColor = isDark ? '#52525b' : '#18181b'
   const dimInkColor = isDark ? '#71717a' : '#78716c'
 
-  // Track viewport width for responsive measures per system
   useEffect(() => {
     const updateSize = () => {
       if (scrollContainerRef.current) {
@@ -394,69 +462,34 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
 
   const measuresPerSystem = useMemo(() => {
     const hasWideMeters =
-      (piece.timeSignature && piece.timeSignature[0] >= 6) ||
-      Boolean(piece.timeSignatureChanges?.some((c) => c.timeSignature[0] >= 6))
+      (piece.timeSignature && piece.timeSignature[0] >= 6 && piece.timeSignature[1] <= 4) ||
+      Boolean(piece.timeSignatureChanges?.some((c) => c.timeSignature[0] >= 6 && c.timeSignature[1] <= 4))
     let base = 2
     if (containerWidth >= 1100) base = hasWideMeters ? 3 : 4
     else if (containerWidth >= 680) base = hasWideMeters ? 2 : 3
     else base = hasWideMeters ? 1 : 2
-    return Math.max(1, Math.min(4, base + zoomOffset))
+    return Math.max(1, Math.min(5, base + zoomOffset))
   }, [containerWidth, piece.timeSignature, piece.timeSignatureChanges, zoomOffset])
 
-  // Key signature analysis: sharps vs flats
-  const { sharpsCount, flatsCount, keySignatureMap, preferFlats, keyLower } = useMemo(() => {
-    const k = (piece.key || '').toLowerCase()
-    let s = 0
-    let f = 0
+  const activeEditionBadge = useMemo(() => {
+    const opts = getEditionOptionsForPiece(piece.id)
+    const found = opts.find((e) => e.id === edition) || opts[0]
+    return found ? found.name : 'Original Score'
+  }, [piece.id, edition])
 
-    // Check flat keys explicitly first when string starts with a flat key (e.g. "Gb Major", "Db Major")
-    if (k.includes('gb maj') || k.includes('eb min') || k.includes('6 flat')) {
-      f = 6
-    } else if (k.includes('db maj') || k.includes('bb min') || k.includes('5 flat')) {
-      f = 5
-    } else if (k.includes('ab maj') || k.includes('f min') || k.includes('4 flat')) {
-      f = 4
-    } else if (k.includes('eb maj') || k.includes('c min') || k.includes('3 flat')) {
-      f = 3
-    } else if (k.includes('bb maj') || k.includes('g min') || k.includes('2 flat')) {
-      f = 2
-    } else if (k.includes('d min') || k.includes('f maj') || k.includes('1 flat')) {
-      f = 1
-    } else if (k.includes('f# maj') || k.includes('d# min') || k.includes('6 sharp')) {
-      s = 6
-    } else if (k.includes('b maj') || k.includes('g# min') || k.includes('5 sharp')) {
-      s = 5
-    } else if (k.includes('c# min') || k.includes('e maj') || k.includes('4 sharp')) {
-      s = 4
-    } else if (k.includes('f# min') || k.includes('a maj') || k.includes('3 sharp')) {
-      s = 3
-    } else if (k.includes('b min') || k.includes('d maj') || k.includes('2 sharp')) {
-      s = 2
-    } else if (k.includes('e min') || k.includes('g maj') || k.includes('1 sharp')) {
-      s = 1
-    }
-
-    const sharpOrder = ['F', 'C', 'G', 'D', 'A', 'E', 'B']
-    const flatOrder = ['B', 'E', 'A', 'D', 'G', 'C', 'F']
-    const map: Record<string, '#' | 'b' | ''> = { C: '', D: '', E: '', F: '', G: '', A: '', B: '' }
-    if (s > 0) {
-      sharpOrder.slice(0, s).forEach((p) => {
-        map[p] = '#'
-      })
-    } else if (f > 0) {
-      flatOrder.slice(0, f).forEach((p) => {
-        map[p] = 'b'
-      })
-    }
-
-    return {
-      sharpsCount: s,
-      flatsCount: f,
-      keySignatureMap: map,
-      preferFlats: f > 0,
-      keyLower: k,
-    }
-  }, [piece.key])
+  // Mid-piece Key Signature resolver (supports modulations like HTTYD D Major -> E Major at M.54!)
+  const getKeySigForMeasure = useCallback(
+    (mNum: number): KeySigInfo => {
+      let keyStr = piece.key || 'C Major'
+      if (piece.keySignatureChanges && piece.keySignatureChanges.length > 0) {
+        for (const chg of piece.keySignatureChanges) {
+          if (chg.measure <= mNum) keyStr = chg.key
+        }
+      }
+      return analyzeKeySignature(keyStr)
+    },
+    [piece.key, piece.keySignatureChanges]
+  )
 
   // Time signature resolver for any measure
   const getTimeSignatureForMeasure = useCallback(
@@ -482,21 +515,18 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
     [getTimeSignatureForMeasure]
   )
 
-  // Clef resolver per measure & hand
   const getClefForMeasure = useCallback(
     (mNum: number, hand: 'right' | 'left'): ClefType => {
       const override = piece.measureClefs?.[mNum]
-      if (hand === 'right') {
-        return override?.right || 'treble'
-      }
+      if (hand === 'right') return override?.right || 'treble'
       return override?.left || piece.leftHandClef || 'bass'
     },
     [piece.measureClefs, piece.leftHandClef]
   )
 
-  // Group notes chronologically by measure + compute monotonic measure start times
+  // Group notes chronologically by measure AND synthesize visual cross-barline tied continuation notes!
   const { measuresMap, maxMeasure, measureNumbers, measureStartTimes } = useMemo(() => {
-    const mMap = new Map<number, NoteEvent[]>()
+    const mMap = new Map<number, VisualNoteEvent[]>()
     let maxM = 1
 
     const sortedAll = [...piece.notes].sort((a, b) => a.startTime - b.startTime || a.midi - b.midi)
@@ -504,8 +534,60 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
       const m = Math.max(1, note.measure || 1)
       if (m > maxM) maxM = m
       if (!mMap.has(m)) mMap.set(m, [])
-      mMap.get(m)!.push(note)
+      mMap.get(m)!.push({ ...note })
     })
+
+    // Synthesize visual tied continuation notes across barlines (e.g. Test Drive M.17->18, M.42->43, M.69->70!)
+    const inferredSecPerQuarter = piece.tempoBpm > 0 ? 60 / piece.tempoBpm : 0.5
+    for (let m = 1; m < maxM; m++) {
+      const curNotes = mMap.get(m)
+      if (!curNotes || curNotes.length === 0) continue
+      const [tsNum, tsDen] = getTimeSignatureForMeasure(m)
+      const beatScale = 4 / (tsDen || 4)
+      const qBeatsBar = tsNum * beatScale
+      const nextNotes = mMap.get(m + 1) || []
+      const nextQBeatsBar = getQuarterBeatsPerMeasure(m + 1)
+
+      for (const n of curNotes) {
+        if (n.isTieContinuation) continue
+        const beat = typeof n.beat === 'number' && n.beat >= 1 ? n.beat : 1
+        const rawBeats =
+          typeof n.durationBeats === 'number' && n.durationBeats > 0
+            ? n.durationBeats
+            : (n.duration || 0.3) / inferredSecPerQuarter
+        const remainingQBeats = Math.max(0.125, qBeatsBar - Math.max(0, beat - 1) * beatScale)
+        const carryOverBeats = rawBeats - remainingQBeats
+        if (carryOverBeats >= 0.42) {
+          // Only synthesize if the next measure doesn't already re-strike the exact pitch on beat 1
+          const alreadyStruckAtNextBeat1 = nextNotes.some(
+            (nn) =>
+              nn.midi === n.midi &&
+              nn.hand === n.hand &&
+              (nn.beat === undefined || nn.beat <= 1.25)
+          )
+          if (!alreadyStruckAtNextBeat1) {
+            if (!mMap.has(m + 1)) mMap.set(m + 1, [])
+            const carryClamped = Math.min(carryOverBeats, nextQBeatsBar)
+            const nextBeat1Start =
+              nextNotes[0]?.startTime !== undefined
+                ? nextNotes[0].startTime
+                : n.startTime + remainingQBeats * inferredSecPerQuarter
+            mMap.get(m + 1)!.push({
+              ...n,
+              id: `${n.id}-tie-m${m + 1}`,
+              measure: m + 1,
+              beat: 1,
+              startTime: nextBeat1Start,
+              duration: carryClamped * inferredSecPerQuarter,
+              durationBeats: carryClamped,
+              isArpeggio: false,
+              isAccent: false,
+              isTieContinuation: true,
+            })
+          }
+        }
+      }
+    }
 
     const nums: number[] = []
     const startTimes = new Map<number, number>()
@@ -513,22 +595,13 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
       nums.push(i)
       const list = mMap.get(i)
       if (list && list.length > 0) {
+        list.sort((a, b) => a.startTime - b.startTime || a.midi - b.midi)
         startTimes.set(i, list[0].startTime)
       }
     }
 
     return { measuresMap: mMap, maxMeasure: maxM, measureNumbers: nums, measureStartTimes: startTimes }
-  }, [piece.notes])
-
-  const pedalsMap = useMemo(() => {
-    const pMap = new Map<number, PedalEvent[]>()
-    piece.pedalEvents?.forEach((pedal) => {
-      const m = Math.max(1, pedal.measure || 1)
-      if (!pMap.has(m)) pMap.set(m, [])
-      pMap.get(m)!.push(pedal)
-    })
-    return pMap
-  }, [piece.pedalEvents])
+  }, [piece.notes, piece.tempoBpm, getTimeSignatureForMeasure, getQuarterBeatsPerMeasure])
 
   const systems = useMemo(() => {
     const list: { systemIndex: number; measures: number[] }[] = []
@@ -541,7 +614,6 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
     return list
   }, [measureNumbers, measuresPerSystem])
 
-  // Reliable chronological currentMeasure lookup (never jumps backwards on overlapping voices!)
   const currentMeasure = useMemo(() => {
     let best = measureNumbers[0] || 1
     for (const m of measureNumbers) {
@@ -559,7 +631,9 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
     return Math.max(0, Math.floor((currentMeasure - 1) / measuresPerSystem))
   }, [currentMeasure, measuresPerSystem])
 
-  // Pinpoint the exact single chord/slot currently awaited in Wait Mode
+  const activeHeaderKey = useMemo(() => getKeySigForMeasure(currentMeasure).keyName, [getKeySigForMeasure, currentMeasure])
+
+  // Pinpoint exact awaited slot in Wait Mode
   const expectedTargetTime = useMemo(() => {
     if (!isWaitMode || expectedNotes.length === 0) return null
     let bestTime: number | null = null
@@ -592,68 +666,58 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
     }
   }, [currentSystemIndex])
 
-  // Map diatonic step to Y coordinate on either upper (right) or lower (left) staff with arbitrary clef
-  const getStepY = useCallback((step: number, hand: 'right' | 'left', clef: ClefType): number => {
-    const topY = hand === 'right' ? TREBLE_TOP_Y : BASS_TOP_Y
+  // Helper: diatonic step -> Y coordinate for any staffTopY and clef
+  const getStepYAt = useCallback((step: number, staffTopY: number, clef: ClefType): number => {
     if (clef === 'treble') {
-      // Top line (Line 5) = F5 (step 10)
-      return topY + (10 - step) * (LINE_SPACING / 2)
-    } else {
-      // Top line (Line 5) = A3 (step -2)
-      return topY + (-2 - step) * (LINE_SPACING / 2)
+      return staffTopY + (10 - step) * (LINE_SPACING / 2)
     }
+    return staffTopY + (-2 - step) * (LINE_SPACING / 2)
   }, [])
 
-  // Calculate ledger lines outside the 5 lines of a given staff
-  const getLedgerLines = useCallback((y: number, hand: 'right' | 'left'): number[] => {
-    const topY = hand === 'right' ? TREBLE_TOP_Y : BASS_TOP_Y
-    const bottomY = topY + STAFF_HEIGHT
+  const getLedgerLinesAt = useCallback((y: number, staffTopY: number): number[] => {
+    const bottomY = staffTopY + STAFF_HEIGHT
     const lines: number[] = []
     if (y >= bottomY + LINE_SPACING - 1) {
-      for (let ly = bottomY + LINE_SPACING; ly <= y + 1.5; ly += LINE_SPACING) {
-        lines.push(ly)
-      }
+      for (let ly = bottomY + LINE_SPACING; ly <= y + 1.5; ly += LINE_SPACING) lines.push(ly)
     }
-    if (y <= topY - LINE_SPACING + 1) {
-      for (let ly = topY - LINE_SPACING; ly >= y - 1.5; ly -= LINE_SPACING) {
-        lines.push(ly)
-      }
+    if (y <= staffTopY - LINE_SPACING + 1) {
+      for (let ly = staffTopY - LINE_SPACING; ly >= y - 1.5; ly -= LINE_SPACING) lines.push(ly)
     }
     return lines
   }, [])
 
-  // Render mathematically exact vector key signature glyphs aligned to exact diatonic steps!
-  const renderKeySignature = useCallback(
-    (hand: 'right' | 'left', clef: ClefType, startX: number) => {
-      if (sharpsCount > 0) {
+  // Render crisp vector key signature aligned mathematically to staffTopY & clef
+  const renderKeySignatureAt = useCallback(
+    (ks: KeySigInfo, staffTopY: number, clef: ClefType, startX: number, prefix: string) => {
+      if (ks.sharpsCount > 0) {
         const steps = clef === 'treble' ? SHARP_TREBLE_STEPS : SHARP_BASS_STEPS
         return (
           <g>
-            {steps.slice(0, sharpsCount).map((st, idx) => (
+            {steps.slice(0, ks.sharpsCount).map((st, idx) => (
               <VectorAccidental
-                key={`ks-s-${hand}-${idx}`}
+                key={`${prefix}-s-${idx}`}
                 type="#"
-                x={startX + idx * 9}
-                y={getStepY(st, hand, clef)}
+                x={startX + idx * 8.5}
+                y={getStepYAt(st, staffTopY, clef)}
                 color={inkColor}
-                scale={0.95}
+                scale={0.93}
               />
             ))}
           </g>
         )
       }
-      if (flatsCount > 0) {
+      if (ks.flatsCount > 0) {
         const steps = clef === 'treble' ? FLAT_TREBLE_STEPS : FLAT_BASS_STEPS
         return (
           <g>
-            {steps.slice(0, flatsCount).map((st, idx) => (
+            {steps.slice(0, ks.flatsCount).map((st, idx) => (
               <VectorAccidental
-                key={`ks-f-${hand}-${idx}`}
+                key={`${prefix}-f-${idx}`}
                 type="b"
-                x={startX + idx * 8.5}
-                y={getStepY(st, hand, clef)}
+                x={startX + idx * 8.2}
+                y={getStepYAt(st, staffTopY, clef)}
                 color={inkColor}
-                scale={0.95}
+                scale={0.93}
               />
             ))}
           </g>
@@ -661,7 +725,7 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
       }
       return null
     },
-    [sharpsCount, flatsCount, inkColor, getStepY]
+    [inkColor, getStepYAt]
   )
 
   return (
@@ -670,7 +734,7 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
       className="w-full h-full overflow-y-auto overflow-x-hidden transition-colors duration-200 select-none pb-24 touch-pan-y"
       style={{ backgroundColor: pageBgColor }}
     >
-      {/* 1. Sticky Compact Sheet Toolbar (Always reachable while scrolling on iPhone & Desktop!) */}
+      {/* 1. Sticky Compact Sheet Toolbar */}
       <div
         className={`sticky top-0 z-20 backdrop-blur-md border-b transition-colors ${
           isDark
@@ -687,13 +751,9 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                   : 'bg-amber-500/15 text-amber-700 border-amber-500/30'
               }`}
             >
-              Henle Urtext
+              {activeEditionBadge}
             </span>
-            <span
-              className={`text-xs font-mono font-semibold ${
-                isDark ? 'text-zinc-400' : 'text-stone-600'
-              }`}
-            >
+            <span className={`text-xs font-mono font-semibold ${isDark ? 'text-zinc-400' : 'text-stone-600'}`}>
               {language === 'de' ? 'Takt' : 'M.'} {currentMeasure} / {maxMeasure}
             </span>
             {handMode !== 'both' && (
@@ -749,7 +809,7 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
               </button>
             )}
 
-            {/* Sheet Zoom (Measures per System — huge readability win on iPhone!) */}
+            {/* Sheet Zoom */}
             <div
               className={`flex items-center rounded-lg border overflow-hidden ${
                 isDark ? 'border-zinc-700 bg-zinc-800/80' : 'border-stone-300 bg-stone-100'
@@ -769,7 +829,7 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
               <button
                 type="button"
                 onClick={() => setZoomOffset((z) => Math.min(2, z + 1))}
-                disabled={measuresPerSystem >= 4}
+                disabled={measuresPerSystem >= 5}
                 className={`p-1.5 border-l transition-colors disabled:opacity-35 ${
                   isDark
                     ? 'border-zinc-700 text-zinc-300 hover:text-amber-400'
@@ -781,7 +841,6 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
               </button>
             </div>
 
-            {/* Fingering Toggle (1–5) */}
             {hasFingeringsInPiece && (
               <button
                 type="button"
@@ -802,7 +861,6 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
               </button>
             )}
 
-            {/* Theme Toggle (Ivory vs OLED Dark) */}
             <button
               type="button"
               onClick={toggleTheme}
@@ -816,7 +874,6 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
               {isDark ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
             </button>
 
-            {/* Jump to Start Measure */}
             <button
               type="button"
               onClick={() => {
@@ -843,26 +900,16 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
           isDark ? 'border-zinc-800/70' : 'border-stone-300/70'
         }`}
       >
-
-        {/* Piece Title & Subtitle */}
-        <div className="text-center mt-2.5 mb-1">
-          <h1
-            className="text-xl sm:text-3xl font-serif font-extrabold tracking-tight"
-            style={{ color: inkColor }}
-          >
+        <div className="text-center mt-1 mb-1">
+          <h1 className="text-xl sm:text-3xl font-serif font-extrabold tracking-tight" style={{ color: inkColor }}>
             {piece.title}
           </h1>
-          <p
-            className={`text-xs sm:text-sm font-serif italic mt-0.5 ${
-              isDark ? 'text-zinc-400' : 'text-stone-600'
-            }`}
-          >
+          <p className={`text-xs sm:text-sm font-serif italic mt-0.5 ${isDark ? 'text-zinc-400' : 'text-stone-600'}`}>
             {piece.composer}
             {piece.opus ? ` • ${piece.opus}` : ''}
           </p>
         </div>
 
-        {/* Initial Tempo, Key & Quick Tap Tip */}
         <div
           className={`flex flex-wrap items-center justify-between gap-2 text-[11px] font-serif font-semibold mt-2 px-1 ${
             isDark ? 'text-zinc-400' : 'text-stone-600'
@@ -889,7 +936,7 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
             </span>
           )}
           <div>
-            <span>{piece.key || 'C Major'}</span>
+            <span>{activeHeaderKey}</span>
             <span className="mx-1.5">•</span>
             <span>
               {(() => {
@@ -909,16 +956,46 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
           const firstMeasInSystem = systemMeasures[0]
           const sysRightClef = getClefForMeasure(firstMeasInSystem, 'right')
           const sysLeftClef = getClefForMeasure(firstMeasInSystem, 'left')
-          const ksCount = Math.max(sharpsCount, flatsCount)
+          const sysKeySig = getKeySigForMeasure(firstMeasInSystem)
+
+          const ksCount = Math.max(sysKeySig.sharpsCount, sysKeySig.flatsCount)
           const ksStartX = 55
-          const ksWidth = ksCount > 0 ? ksCount * 9 + 4 : 0
+          const ksWidth = ksCount > 0 ? ksCount * 8.5 + 4 : 0
           const accoladeWidth = Math.max(
             isFirstSystem ? 92 : 70,
             ksStartX + ksWidth + (isFirstSystem ? 24 : 8)
           )
           const availableMeasureWidth = SYSTEM_WIDTH - accoladeWidth
 
-          // Density-weighted measure widths so busy 16th/32nd bars breathe cleanly & sparse bars look balanced!
+          // Pre-scan vertical inter-staff needs for this system so low treble notes (e.g. Test Drive M.1 D3!)
+          // and high bass notes NEVER collide between treble and bass staves!
+          let lowestTrebleDipPx = 0
+          let highestBassRisePx = 0
+          for (const mNum of systemMeasures) {
+            const mNotes = measuresMap.get(mNum) || []
+            const mKs = getKeySigForMeasure(mNum)
+            const rClef = getClefForMeasure(mNum, 'right')
+            const lClef = getClefForMeasure(mNum, 'left')
+            for (const n of mNotes) {
+              const p = parseNotePitchForKey(n.noteName, n.midi, mKs)
+              if (n.hand !== 'left') {
+                const y = getStepYAt(p.step, TREBLE_TOP_Y, rClef)
+                lowestTrebleDipPx = Math.max(lowestTrebleDipPx, y - TREBLE_BOTTOM_Y)
+              } else {
+                const yRel = getStepYAt(p.step, 0, lClef) // negative if above top bass line!
+                highestBassRisePx = Math.max(highestBassRisePx, -yRel)
+              }
+            }
+          }
+          const dynamicInterGap = Math.max(
+            DEFAULT_INTER_STAFF_GAP,
+            Math.ceil(lowestTrebleDipPx + highestBassRisePx + 30)
+          )
+          const sysBassTopY = TREBLE_BOTTOM_Y + dynamicInterGap
+          const sysBassBottomY = sysBassTopY + STAFF_HEIGHT
+          const sysInterMidY = TREBLE_BOTTOM_Y + Math.round(dynamicInterGap * 0.5)
+
+          // Density-weighted measure widths inside this system
           const rawWeights = systemMeasures.map((mNum, mIdx) => {
             const notesInM = measuresMap.get(mNum) || []
             const slotSet = new Set<number>()
@@ -926,13 +1003,16 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
             const curTs = getTimeSignatureForMeasure(mNum)
             const prevTs = mNum > 1 ? getTimeSignatureForMeasure(mNum - 1) : curTs
             const meterChg = mNum > 1 && (curTs[0] !== prevTs[0] || curTs[1] !== prevTs[1])
+            const curKs = getKeySigForMeasure(mNum)
+            const prevKs = mNum > 1 ? getKeySigForMeasure(mNum - 1) : curKs
+            const keyChg = mIdx > 0 && curKs.keyName !== prevKs.keyName
             const rClef = getClefForMeasure(mNum, 'right')
             const lClef = getClefForMeasure(mNum, 'left')
             const prevR = mNum > 1 ? getClefForMeasure(mNum - 1, 'right') : rClef
             const prevL = mNum > 1 ? getClefForMeasure(mNum - 1, 'left') : lClef
             const clefChg = mIdx > 0 && (rClef !== prevR || lClef !== prevL)
             const densityWeight = Math.max(1.0, Math.pow(Math.max(1, slotSet.size), 0.58))
-            const padBoost = (meterChg ? 0.35 : 0) + (clefChg ? 0.35 : 0)
+            const padBoost = (meterChg ? 0.35 : 0) + (clefChg ? 0.35 : 0) + (keyChg ? 0.5 : 0)
             return Math.min(3.8, densityWeight + padBoost)
           })
           const sumWeights = rawWeights.reduce((a, b) => a + b, 0) || 1
@@ -944,19 +1024,16 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
             accX += measureWidths[i]
           }
 
-          // Pre-build EVERY measure's notation data BEFORE rendering so we can compute exact dynamic SVG height!
           let minSystemY = TREBLE_TOP_Y - 56
-          let maxSystemY = BASS_BOTTOM_Y + 20
-          let anyPedalInSystem = false
+          let maxSystemY = sysBassBottomY + 20
 
+          // Pre-build every measure in this system
           const builtMeasures = systemMeasures.map((mNum, mIdx) => {
             const mStartX = measureStarts[mIdx]
             const measureWidth = measureWidths[mIdx]
             const mEndX = mStartX + measureWidth
             const isCurrent = mNum === currentMeasure
             const notesInMeasure = measuresMap.get(mNum) || []
-            const pedalsInMeasure = pedalsMap.get(mNum) || []
-            if (pedalsInMeasure.length > 0) anyPedalInSystem = true
             const isLastOfPiece = mNum === maxMeasure
 
             const rightClef = getClefForMeasure(mNum, 'right')
@@ -968,19 +1045,21 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
 
             const curTs = getTimeSignatureForMeasure(mNum)
             const prevTs = mNum > 1 ? getTimeSignatureForMeasure(mNum - 1) : curTs
-            const showMeterChange =
-              mNum > 1 && (curTs[0] !== prevTs[0] || curTs[1] !== prevTs[1])
+            const showMeterChange = mNum > 1 && (curTs[0] !== prevTs[0] || curTs[1] !== prevTs[1])
 
-            const sortedNotes = [...notesInMeasure].sort(
-              (a, b) => a.startTime - b.startTime || a.midi - b.midi
-            )
+            const curKs = getKeySigForMeasure(mNum)
+            const prevKs = mNum > 1 ? getKeySigForMeasure(mNum - 1) : curKs
+            const showKeyChange = mIdx > 0 && curKs.keyName !== prevKs.keyName
+            const nextKs = mNum < maxMeasure ? getKeySigForMeasure(mNum + 1) : curKs
+            const showEndKeyChangeDoubleBar = mNum < maxMeasure && nextKs.keyName !== curKs.keyName
+
+            const sortedNotes = [...notesInMeasure].sort((a, b) => a.startTime - b.startTime || a.midi - b.midi)
             const nextMeasureNotes = measuresMap.get(mNum + 1)
             const nominalBeats = curTs[0] || 4
             const beatScaleFactor = 4 / (curTs[1] || 4) // 1 for x/4, 0.5 for x/8, 2 for x/2
             const quarterBeatsInBar = getQuarterBeatsPerMeasure(mNum)
-            const inferredSecPerQuarter = piece.tempoBpm > 0 ? 60 / piece.tempoBpm : 0.6
+            const inferredSecPerQuarter = piece.tempoBpm > 0 ? 60 / piece.tempoBpm : 0.5
 
-            // Estimate true beat-1 start time of this measure for accurate playhead sweeping
             const firstNoteBeatOffsetSec =
               sortedNotes[0] && typeof sortedNotes[0].beat === 'number' && sortedNotes[0].beat > 1
                 ? (sortedNotes[0].beat - 1) * beatScaleFactor * inferredSecPerQuarter
@@ -996,43 +1075,45 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                 : Math.max(naturalEnd, mStartTime + quarterBeatsInBar * inferredSecPerQuarter)
             const mDuration = Math.max(0.25, mEndTime - mStartTime)
 
-            // Automatic 8va detection for extreme high right-hand passages (e.g. D7/E7 in HTTYD M.8-11, La Campanella!)
+            // Automatic 8va detection ONLY for truly extreme passages (step >= 23 = E7+ — 6+ ledger lines!)
+            // Prevents jarring 1-bar octave jumps on normal high piano passages (e.g. Test Drive M.29 vs M.30)
             const rhNotesRaw = sortedNotes.filter((n) => n.hand !== 'left')
-            const maxRhStep = rhNotesRaw.reduce((mx, n) => {
-              const p = parseNotePitchForKey(n.noteName, n.midi, keySignatureMap, preferFlats, keyLower)
-              return Math.max(mx, p.step)
-            }, -99)
-            const minRhStep = rhNotesRaw.reduce((mn, n) => {
-              const p = parseNotePitchForKey(n.noteName, n.midi, keySignatureMap, preferFlats, keyLower)
-              return Math.min(mn, p.step)
-            }, 99)
-            // Engage 8va whenever treble reaches A6+ (step >= 19, 5+ ledger lines!) OR sustained high passage >= G6
+            const maxRhStep = rhNotesRaw.reduce(
+              (mx, n) => Math.max(mx, parseNotePitchForKey(n.noteName, n.midi, curKs).step),
+              -99
+            )
+            const minRhStep = rhNotesRaw.reduce(
+              (mn, n) => Math.min(mn, parseNotePitchForKey(n.noteName, n.midi, curKs).step),
+              99
+            )
             const useRight8va =
               rightClef === 'treble' &&
               rhNotesRaw.length > 0 &&
-              (maxRhStep >= 19 || (maxRhStep >= 17 && minRhStep >= 4))
+              maxRhStep >= 23 &&
+              minRhStep >= 10
 
+            const keyChgWidth = showKeyChange ? Math.max(curKs.sharpsCount, curKs.flatsCount) * 9.0 + 16 : 0
             const extraLeftPad =
-              (showMeterChange ? 22 : 0) + (showRightClefChange || showLeftClefChange ? 24 : 0)
+              (showMeterChange ? 22 : 0) +
+              (showRightClefChange || showLeftClefChange ? 24 : 0) +
+              keyChgWidth
             const innerPaddingLeft = 20 + extraLeftPad
             const innerPaddingRight = 16
-            const usableMeasureWidth = Math.max(
-              38,
-              measureWidth - innerPaddingLeft - innerPaddingRight
-            )
+            const usableMeasureWidth = Math.max(38, measureWidth - innerPaddingLeft - innerPaddingRight)
 
-            // 1. Unified Time-Aligned Columns (35ms cluster window)
+            // 1. Unified Time-Aligned Columns (35ms window, plus exact beat matching for rolled chords)
             const colMap = new Map<
               number,
-              { tKey: number; startTime: number; beat: number; right: NoteEvent[]; left: NoteEvent[]; x: number }
+              { tKey: number; startTime: number; beat: number; right: VisualNoteEvent[]; left: VisualNoteEvent[]; x: number }
             >()
             sortedNotes.forEach((n) => {
-              const clusterKey = Math.round(n.startTime * 28) / 28
+              const beatEst =
+                typeof n.beat === 'number' && n.beat >= 1 && n.beat < nominalBeats + 1
+                  ? n.beat
+                  : 1 + Math.min(nominalBeats - 0.08, Math.max(0, ((n.startTime - mStartTime) / mDuration) * nominalBeats))
+              // Group rolled arpeggio notes & exact simultaneous beats cleanly
+              const clusterKey = Math.round(beatEst * 16) / 16
               if (!colMap.has(clusterKey)) {
-                const beatEst =
-                  typeof n.beat === 'number' && n.beat >= 1 && n.beat < nominalBeats + 1
-                    ? n.beat
-                    : 1 + Math.min(nominalBeats - 0.08, Math.max(0, ((n.startTime - mStartTime) / mDuration) * nominalBeats))
                 colMap.set(clusterKey, {
                   tKey: clusterKey,
                   startTime: n.startTime,
@@ -1047,18 +1128,16 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
               else col.right.push(n)
             })
 
-            const columns = Array.from(colMap.values()).sort((a, b) => a.startTime - b.startTime)
+            const columns = Array.from(colMap.values()).sort((a, b) => a.beat - b.beat || a.startTime - b.startTime)
 
-            // Proportional horizontal beat positioning
             columns.forEach((col) => {
               const beatOffset = Math.max(0, col.beat - 1)
               const ratio = Math.min(0.92, beatOffset / Math.max(1, nominalBeats))
               col.x = mStartX + innerPaddingLeft + ratio * usableMeasureWidth
             })
 
-            // Enforce minimum column spacing to eliminate notehead collisions
             if (columns.length > 1) {
-              const minSpacing = Math.min(22, usableMeasureWidth / Math.max(columns.length, 1))
+              const minSpacing = Math.min(20, usableMeasureWidth / Math.max(columns.length, 1))
               for (let i = 1; i < columns.length; i++) {
                 if (columns[i].x < columns[i - 1].x + minSpacing) {
                   columns[i].x = columns[i - 1].x + minSpacing
@@ -1079,8 +1158,10 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
               }
             }
 
-            // Resolve note rhythm clamped cleanly to remaining beats inside the bar + detect barline ties
-            const resolveNoteRhythm = (n: NoteEvent, colBeat: number): { shape: RhythmShape; tiedForward: boolean } => {
+            const resolveNoteRhythm = (
+              n: VisualNoteEvent,
+              colBeat: number
+            ): { shape: RhythmShape; tiedForward: boolean } => {
               const rawBeats =
                 typeof n.durationBeats === 'number' && n.durationBeats > 0
                   ? n.durationBeats
@@ -1089,8 +1170,8 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                 0.125,
                 quarterBeatsInBar - Math.max(0, colBeat - 1) * beatScaleFactor
               )
-              const overflowsBar = rawBeats > remainingQuarterBeats + 0.35
-              const nextHasSamePitch = Boolean(
+              const overflowsBar = !n.isTieContinuation && rawBeats > remainingQuarterBeats + 0.38
+              const nextHasContinuation = Boolean(
                 overflowsBar &&
                   nextMeasureNotes?.some(
                     (nn) =>
@@ -1102,20 +1183,18 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
               const clampedBeats = Math.min(rawBeats, remainingQuarterBeats + 0.05)
               return {
                 shape: classifyRhythm(clampedBeats),
-                tiedForward: overflowsBar && (nextHasSamePitch || rawBeats >= remainingQuarterBeats + 0.75),
+                tiedForward: Boolean(n.tieToNext || (overflowsBar && nextHasContinuation)),
               }
             }
 
-            // 2. Build Voice Clusters per Staff with Key-Aware Enharmonics, True Voice-1-High / Voice-2-Low,
-            //    Never Mixing Hollow & Solid Heads on One Stem, Second-Interval Displacement & Staggered Accidentals!
+            // 2. Build Voice Clusters per Staff
             const buildStaffClusters = (hand: 'right' | 'left', clef: ClefType) => {
-              const topY = hand === 'right' ? TREBLE_TOP_Y : BASS_TOP_Y
-              const middleLineY = topY + LINE_SPACING * 2
+              const staffTopY = hand === 'right' ? TREBLE_TOP_Y : sysBassTopY
+              const middleLineY = staffTopY + LINE_SPACING * 2
               const octaveShiftSteps = hand === 'right' && useRight8va ? -7 : 0
               const measureAccState = new Map<string, '#' | 'b' | ''>()
               const staffNotesAll = sortedNotes.filter((n) => (hand === 'left' ? n.hand === 'left' : n.hand !== 'left'))
 
-              // Check if multi-voice is present and verify Voice 1 = higher pitch, Voice 2 = lower pitch!
               const explicitMultiVoice = staffNotesAll.some((n) => n.voice === 2)
               let flipExplicitVoices = false
               if (explicitMultiVoice) {
@@ -1135,7 +1214,7 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                 const handNotes = hand === 'right' ? col.right : col.left
                 if (handNotes.length === 0) return
 
-                const voiceGroups = new Map<1 | 2, NoteEvent[]>()
+                const voiceGroups = new Map<1 | 2, VisualNoteEvent[]>()
                 if (explicitMultiVoice) {
                   handNotes.forEach((n) => {
                     const rawV: 1 | 2 = n.voice === 2 ? 2 : 1
@@ -1144,7 +1223,6 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                     voiceGroups.get(v)!.push(n)
                   })
                 } else {
-                  // Auto-split polyphonic chords when hollow (half/whole) & filled (quarter/8th/16th) notes occur together!
                   const resolved = handNotes.map((n) => resolveNoteRhythm(n, col.beat).shape)
                   const hasHollow = resolved.some((r) => r.hollow)
                   const hasSolid = resolved.some((r) => !r.hollow)
@@ -1174,8 +1252,8 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                   }
                 }
 
-                // Further guard: never let a single voice cluster mix hollow & solid noteheads on the same stem
-                const sanitizedGroups = new Map<1 | 2, NoteEvent[]>()
+                // Never mix hollow & solid heads on one shared stem
+                const sanitizedGroups = new Map<1 | 2, VisualNoteEvent[]>()
                 voiceGroups.forEach((vNotes, v) => {
                   if (voiceGroups.size === 1 && vNotes.length >= 2) {
                     const shapes = vNotes.map((n) => resolveNoteRhythm(n, col.beat).shape)
@@ -1199,15 +1277,14 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                 sanitizedGroups.forEach((vNotes, voice) => {
                   const parsed = vNotes
                     .map((n) => {
-                      const p = parseNotePitchForKey(n.noteName, n.midi, keySignatureMap, preferFlats, keyLower)
+                      const p = parseNotePitchForKey(n.noteName, n.midi, curKs)
                       const visualStep = p.step + octaveShiftSteps
-                      const y = getStepY(visualStep, hand, clef)
+                      const y = getStepYAt(visualStep, staffTopY, clef)
                       const { shape: rhythm, tiedForward } = resolveNoteRhythm(n, col.beat)
                       return { note: n, parsed: p, visualStep, y, rhythm, tiedForward }
                     })
                     .sort((a, b) => a.visualStep - b.visualStep)
 
-                  // Dominant cluster rhythm (all notes on a shared stem share identical head/beam type!)
                   const sortedRhythms = [...parsed].sort((a, b) => a.rhythm.beats - b.rhythm.beats)
                   const clusterRhythm = sortedRhythms[0].rhythm
 
@@ -1244,16 +1321,21 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                     displacementMap.set(cur.note.id, xOff)
                   }
 
-                  // Stagger vector accidentals cleanly horizontally if vertical distance < 13px
+                  // Stagger vector accidentals horizontally
                   const placedAccY: { y: number; slot: number }[] = []
                   const topToBottom = [...parsed].sort((a, b) => a.y - b.y)
                   const accInfoMap = new Map<string, { sym: '#' | 'b' | 'n' | null; xOff: number }>()
 
                   for (const item of topToBottom) {
+                    // Tied continuations at beat 1 don't re-print bar accidentals unless key changed
+                    if (item.note.isTieContinuation) {
+                      accInfoMap.set(item.note.id, { sym: null, xOff: 0 })
+                      continue
+                    }
                     const stateKey = `${item.parsed.letter}:${item.parsed.octave}`
                     const activeAcc = measureAccState.has(stateKey)
                       ? measureAccState.get(stateKey)!
-                      : keySignatureMap[item.parsed.letter] ?? ''
+                      : curKs.keySignatureMap[item.parsed.letter] ?? ''
                     let sym: '#' | 'b' | 'n' | null = null
                     if (item.parsed.accidental !== activeAcc) {
                       if (item.parsed.accidental === '#') sym = '#'
@@ -1283,8 +1365,9 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                       xOffset: displacementMap.get(item.note.id) || 0,
                       accidental: acc.sym,
                       accidentalXOffset: acc.xOff,
-                      rhythm: clusterRhythm, // Consistent head/dot shape across shared stem!
+                      rhythm: clusterRhythm,
                       tiedForward: item.tiedForward,
+                      tiedBackward: Boolean(item.note.isTieContinuation),
                     })
                   }
 
@@ -1293,10 +1376,9 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                     isWaitMode &&
                     expectedTargetTime !== null &&
                     expectedNotes.length > 0 &&
-                    vNotes.some((n) => expectedNotes.includes(n.midi)) &&
+                    vNotes.some((n) => !n.isTieContinuation && expectedNotes.includes(n.midi)) &&
                     Math.abs(col.startTime - expectedTargetTime) < 0.045
 
-                  // Scoped strictly to playback window so pressing C4 NEVER lights up every C4 in the whole score!
                   const isSounding =
                     isHandActive &&
                     vNotes.some((n) => {
@@ -1333,6 +1415,8 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                     highestY,
                     lowestY,
                     isTriplet: vNotes.some((n) => Boolean(n.isTriplet)),
+                    isArpeggio: vNotes.length >= 2 && vNotes.some((n) => Boolean(n.isArpeggio)),
+                    isAccent: vNotes.some((n) => Boolean(n.isAccent)),
                     isExpected,
                     isSounding,
                     color,
@@ -1340,7 +1424,7 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                 })
               })
 
-              // 3. Build Horizontal Beam Groups
+              // 3. Build Horizontal Beam Groups with STRICT MuseScore/Henle 1-Beat 16th Grouping!
               const beamGroups: BeamGroup[] = []
               const beamedClusterIds = new Set<string>()
               const cKey = (c: VoiceCluster) => `${c.hand}-${c.voice}-${c.tKey}`
@@ -1419,9 +1503,27 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                   currentRun = []
                 }
 
-                // Standard beat-group boundaries: 2 beats in 4/4, 3 in 6/4 or 3/8 or 6/8, 1 in 2/4
-                const groupSizeBeats =
-                  curTs[0] === 6 || curTs[0] === 3 ? 3 : curTs[0] === 2 && curTs[1] === 4 ? 1 : 2
+                // Helper: compute beat-group index matching textbook engraving!
+                // - 16th/32nd runs ALWAYS break at every quarter-note beat (4 sixteenths per beat — matches Test Drive PDF M.28-30, 40-41, 71!)
+                // - Pure 8th-note runs in 4/4 beam in 2-beat half-bar groups (matches Test Drive PDF M.4-11!)
+                // - 7/8 beams in [3+2+2] (beats 1-3, 4-5, 6-7)
+                // - 6/4, 6/8, 3/8 beam in 3-beat groups; 2/4 beams per 1 beat when 16ths appear, 2 beats for pure 8ths
+                const getBeamBucket = (beat: number, hasFineSubdivision: boolean): number => {
+                  const b0 = Math.max(0, beat - 1)
+                  if (curTs[0] === 7 && curTs[1] === 8) {
+                    if (b0 < 3) return 0
+                    if (b0 < 5) return 1
+                    return 2
+                  }
+                  if (curTs[0] === 6 || curTs[0] === 3) {
+                    return Math.floor((b0 + 0.01) / (hasFineSubdivision && curTs[1] === 4 ? 1 : 3))
+                  }
+                  if (hasFineSubdivision) {
+                    // Strict 1-quarter-beat grouping for 16th & 32nd runs!
+                    return Math.floor(b0 + 0.01)
+                  }
+                  return Math.floor((b0 + 0.01) / 2)
+                }
 
                 for (const c of vClusters) {
                   if (c.rhythm.beams === 0) {
@@ -1430,12 +1532,15 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                   }
                   if (currentRun.length > 0) {
                     const prev = currentRun[currentRun.length - 1]
-                    const prevGroup = Math.floor((prev.beat - 0.99) / groupSizeBeats)
-                    const curGroup = Math.floor((c.beat - 0.99) / groupSizeBeats)
+                    const runHasSixteenths =
+                      c.rhythm.beams >= 2 || currentRun.some((x) => x.rhythm.beams >= 2)
+                    const prevBucket = getBeamBucket(prev.beat, runHasSixteenths)
+                    const curBucket = getBeamBucket(c.beat, runHasSixteenths)
                     const beatGap = c.beat - prev.beat
+                    // Break on beat boundary, large rest gap (> 0.65 beat for 16ths, > 1.1 for 8ths), or triplet boundary
                     if (
-                      curGroup !== prevGroup ||
-                      beatGap > 1.15 ||
+                      curBucket !== prevBucket ||
+                      beatGap > (runHasSixteenths ? 0.65 : 1.12) ||
                       prev.isTriplet !== c.isTriplet ||
                       (c.isTriplet && currentRun.length >= 3)
                     ) {
@@ -1447,14 +1552,13 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                 flushRun()
               }
 
-              // 4. Clean Engraved Rests (NEVER overlaps notes, NEVER puts a whole rest on a non-empty pickup bar!)
+              // 4. Engraved Rests (whole, half, quarter, eighth & sixteenth — zero overlaps!)
               const rests: MeasureRest[] = []
               const handClusterXs = clusters.map((c) => c.x)
-              const hasCollisionAtX = (rx: number) => handClusterXs.some((cx) => Math.abs(cx - rx) < 13)
+              const hasCollisionAtX = (rx: number) => handClusterXs.some((cx) => Math.abs(cx - rx) < 12.5)
 
               if (notesInMeasure.length > 0) {
                 if (staffNotesAll.length === 0) {
-                  // Truly empty hand for the whole bar (skip on 1/4 pickup bar)
                   if (nominalBeats >= 2) {
                     rests.push({
                       beat: 1,
@@ -1466,8 +1570,17 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                   }
                 } else {
                   const firstBeat = Math.min(...staffNotesAll.map((n) => Math.max(1, n.beat || 1)))
-                  // Handle partial-beat opening rest (e.g. beat 1.5 in HTTYD 1/4 pickup -> clean eighth rest!)
-                  if (firstBeat >= 1.35 && firstBeat < 1.85) {
+                  if (curTs[1] === 8 && firstBeat >= 2.75) {
+                    const rx = mStartX + innerPaddingLeft
+                    if (!hasCollisionAtX(rx)) {
+                      rests.push({ beat: 1, durationBeats: 2, kind: 'quarter', x: rx, hand })
+                    }
+                  } else if (curTs[1] === 8 && firstBeat >= 1.75) {
+                    const rx = mStartX + innerPaddingLeft
+                    if (!hasCollisionAtX(rx)) {
+                      rests.push({ beat: 1, durationBeats: 1, kind: 'eighth', x: rx, hand })
+                    }
+                  } else if (firstBeat >= 1.35 && firstBeat < 1.85) {
                     const rx = mStartX + innerPaddingLeft
                     if (!hasCollisionAtX(rx)) {
                       rests.push({ beat: 1, durationBeats: 0.5, kind: 'eighth', x: rx, hand })
@@ -1481,7 +1594,6 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
 
                     let b = 1
                     while (b <= nominalBeats) {
-                      // A beat is covered if ANY note overlaps [b, b + 0.85) — prevents bogus quarter rests on triplet upbeats!
                       const covered = intervals.some(([s, e]) => s < b + 0.85 && e > b + 0.12)
                       if (!covered) {
                         let span = 1
@@ -1523,7 +1635,6 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                 }
               }
 
-              // Track vertical extremes so dynamic viewBox NEVER clips high/low notes, beams, or fingerings
               for (const c of clusters) {
                 minSystemY = Math.min(minSystemY, c.highestY - 12)
                 maxSystemY = Math.max(maxSystemY, c.lowestY + 12)
@@ -1531,14 +1642,18 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                   minSystemY = Math.min(minSystemY, c.stemEndY - 8)
                   maxSystemY = Math.max(maxSystemY, c.stemEndY + 8)
                 }
+                if (c.isAccent) {
+                  minSystemY = Math.min(minSystemY, c.highestY - 20)
+                  maxSystemY = Math.max(maxSystemY, c.lowestY + 20)
+                }
                 if (showFingering && c.notes.some((pn) => pn.note.finger)) {
-                  if (hand === 'right') minSystemY = Math.min(minSystemY, c.highestY - 22)
-                  else maxSystemY = Math.max(maxSystemY, c.lowestY + 22)
+                  if (hand === 'right') minSystemY = Math.min(minSystemY, Math.min(c.highestY - 20, c.stemEndY - 14))
+                  else maxSystemY = Math.max(maxSystemY, Math.max(c.lowestY + 20, c.stemEndY + 18))
                 }
               }
               for (const bg of beamGroups) {
-                minSystemY = Math.min(minSystemY, bg.yStart - 10, bg.yEnd - 10)
-                maxSystemY = Math.max(maxSystemY, bg.yStart + 10, bg.yEnd + 10)
+                minSystemY = Math.min(minSystemY, bg.yStart - 12, bg.yEnd - 12)
+                maxSystemY = Math.max(maxSystemY, bg.yStart + 12, bg.yEnd + 12)
               }
 
               return { clusters, beamGroups, beamedClusterIds, rests, isHandActive }
@@ -1547,8 +1662,24 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
             const rhData = buildStaffClusters('right', rightClef)
             const lhData = buildStaffClusters('left', leftClef)
 
+            // Collision-free vertical headroom above treble staff for measure #, ★ START badge, WAIT pointer & tempo text!
+            const rhLeftZoneHighY = rhData.clusters
+              .filter((c) => c.x < mStartX + innerPaddingLeft + 34)
+              .reduce((mn, c) => Math.min(mn, c.highestY - 8, c.isStemUp ? c.stemEndY - 6 : c.highestY - 8), TREBLE_TOP_Y - 4)
+            const rhAnyHighY = rhData.clusters.reduce(
+              (mn, c) => Math.min(mn, c.highestY - 8, c.isStemUp ? c.stemEndY - 6 : c.highestY - 8),
+              TREBLE_TOP_Y - 4
+            )
+            const measNumY = Math.min(TREBLE_TOP_Y - 12, rhLeftZoneHighY - 8)
+            const waitArrowY = Math.min(TREBLE_TOP_Y - 22, rhAnyHighY - 12)
+            const startBadgeTopY = Math.min(TREBLE_TOP_Y - 54, measNumY - 34, waitArrowY - 34)
+            const tempoTextY = Math.min(TREBLE_TOP_Y - 43, rhAnyHighY - 24)
+
+            minSystemY = Math.min(minSystemY, measNumY - 16)
+            if (mNum === startMeasure) minSystemY = Math.min(minSystemY, startBadgeTopY - 6)
+            if (piece.measureMarkings?.[mNum]?.tempo) minSystemY = Math.min(minSystemY, tempoTextY - 14)
             if (useRight8va) {
-              minSystemY = Math.min(minSystemY, TREBLE_TOP_Y - 40)
+              minSystemY = Math.min(minSystemY, rhAnyHighY - 26)
             }
 
             const playheadRatio = Math.max(0, Math.min(1, (currentTime - mStartTime) / mDuration))
@@ -1560,9 +1691,13 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
               mStartX,
               mEndX,
               measureWidth,
+              mStartTime,
+              mEndTime,
+              mDuration,
+              innerPaddingLeft,
+              usableMeasureWidth,
               isCurrent,
               sortedNotes,
-              pedalsInMeasure,
               isLastOfPiece,
               rightClef,
               leftClef,
@@ -1570,21 +1705,63 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
               showLeftClefChange,
               curTs,
               showMeterChange,
+              curKs,
+              showKeyChange,
+              keyChgWidth,
+              showEndKeyChangeDoubleBar,
               columns,
               rhData,
               lhData,
               useRight8va,
+              measNumY,
+              waitArrowY,
+              startBadgeTopY,
+              tempoTextY,
               playheadX,
               marking: piece.measureMarkings?.[mNum],
             }
           })
 
-          // Compute exact dynamic vertical viewBox bounds for this system (ZERO clipping, ZERO Pedal collisions!)
+          // Build exact multi-span angled Pedal Brackets across this system from real PedalEvents!
+          const sysStartTime = builtMeasures[0]?.mStartTime ?? 0
+          const sysEndTime = builtMeasures[builtMeasures.length - 1]?.mEndTime ?? sysStartTime + 4
+          const timeToSystemX = (t: number): number => {
+            for (const bm of builtMeasures) {
+              if (t <= bm.mEndTime + 0.02 || bm === builtMeasures[builtMeasures.length - 1]) {
+                const frac = Math.max(0, Math.min(1, (t - bm.mStartTime) / bm.mDuration))
+                return bm.mStartX + bm.innerPaddingLeft * 0.5 + frac * (bm.measureWidth - bm.innerPaddingLeft * 0.5)
+              }
+            }
+            return accoladeWidth
+          }
+
+          const systemPedalBrackets: { x1: number; x2: number; startsHere: boolean; endsHere: boolean; isHalf: boolean }[] = []
+          if (piece.pedalEvents && piece.pedalEvents.length > 0) {
+            for (const p of piece.pedalEvents) {
+              const pEnd = p.startTime + Math.max(0.25, p.duration || 1.2)
+              if (pEnd < sysStartTime + 0.04 || p.startTime > sysEndTime - 0.04) continue
+              const startsHere = p.startTime >= sysStartTime - 0.04
+              const endsHere = pEnd <= sysEndTime + 0.04
+              const x1 = startsHere ? Math.max(accoladeWidth + 4, timeToSystemX(p.startTime)) : accoladeWidth + 2
+              const x2 = endsHere ? Math.min(SYSTEM_WIDTH - 4, timeToSystemX(pEnd)) : SYSTEM_WIDTH - 2
+              if (x2 - x1 >= 12) {
+                systemPedalBrackets.push({
+                  x1,
+                  x2,
+                  startsHere,
+                  endsHere,
+                  isHalf: p.type === 'half' || (p.depth > 0 && p.depth <= 75),
+                })
+              }
+            }
+          }
+
+          const anyPedalInSystem = systemPedalBrackets.length > 0
           const svgMinY = Math.min(0, Math.floor(minSystemY - 10))
-          const dynamicPedalY = Math.max(BASS_BOTTOM_Y + 28, Math.ceil(maxSystemY + 12))
+          const dynamicPedalY = Math.max(sysBassBottomY + 26, Math.ceil(maxSystemY + 12))
           const svgMaxY = anyPedalInSystem
-            ? dynamicPedalY + 20
-            : Math.max(BASS_BOTTOM_Y + 26, Math.ceil(maxSystemY + 16))
+            ? dynamicPedalY + 18
+            : Math.max(sysBassBottomY + 26, Math.ceil(maxSystemY + 16))
           const svgHeight = svgMaxY - svgMinY
 
           return (
@@ -1606,37 +1783,28 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
               >
                 {/* --- A. ACCOLADE BRACE & CALIBRATED SMuFL CLEFS --- */}
                 <path
-                  d={`M 14 ${TREBLE_TOP_Y} C 4 ${TREBLE_TOP_Y + 22}, 4 ${INTER_STAFF_MID_Y - 12}, 0 ${INTER_STAFF_MID_Y} C 4 ${INTER_STAFF_MID_Y + 12}, 4 ${BASS_BOTTOM_Y - 22}, 14 ${BASS_BOTTOM_Y}`}
+                  d={`M 14 ${TREBLE_TOP_Y} C 4 ${TREBLE_TOP_Y + 22}, 4 ${sysInterMidY - 12}, 0 ${sysInterMidY} C 4 ${sysInterMidY + 12}, 4 ${sysBassBottomY - 22}, 14 ${sysBassBottomY}`}
                   fill="none"
                   stroke={inkColor}
                   strokeWidth="2.2"
                 />
-                <line
-                  x1="16"
-                  y1={TREBLE_TOP_Y}
-                  x2="16"
-                  y2={BASS_BOTTOM_Y}
-                  stroke={inkColor}
-                  strokeWidth="1.6"
-                />
+                <line x1="16" y1={TREBLE_TOP_Y} x2="16" y2={sysBassBottomY} stroke={inkColor} strokeWidth="1.6" />
 
-                {/* Upper Staff Clef */}
                 {sysRightClef === 'treble' ? (
                   <TrebleClefGlyph x={20} topY={TREBLE_TOP_Y} color={inkColor} />
                 ) : (
                   <BassClefGlyph x={20} topY={TREBLE_TOP_Y} color={inkColor} />
                 )}
 
-                {/* Lower Staff Clef */}
                 {sysLeftClef === 'treble' ? (
-                  <TrebleClefGlyph x={20} topY={BASS_TOP_Y} color={inkColor} />
+                  <TrebleClefGlyph x={20} topY={sysBassTopY} color={inkColor} />
                 ) : (
-                  <BassClefGlyph x={20} topY={BASS_TOP_Y} color={inkColor} />
+                  <BassClefGlyph x={20} topY={sysBassTopY} color={inkColor} />
                 )}
 
-                {/* Mathematically aligned Vector Key Signatures */}
-                {renderKeySignature('right', sysRightClef, ksStartX)}
-                {renderKeySignature('left', sysLeftClef, ksStartX)}
+                {/* Per-System Active Key Signature (handles mid-piece modulations like D Major -> E Major!) */}
+                {renderKeySignatureAt(sysKeySig, TREBLE_TOP_Y, sysRightClef, ksStartX, `sys-${system.systemIndex}-r`)}
+                {renderKeySignatureAt(sysKeySig, sysBassTopY, sysLeftClef, ksStartX, `sys-${system.systemIndex}-l`)}
 
                 {/* Initial Time Signature on First System */}
                 {isFirstSystem && (() => {
@@ -1649,10 +1817,10 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                       <text x={accoladeWidth - 11} y={TREBLE_TOP_Y + LINE_SPACING * 3.7}>
                         {ts[1]}
                       </text>
-                      <text x={accoladeWidth - 11} y={BASS_TOP_Y + LINE_SPACING * 1.7}>
+                      <text x={accoladeWidth - 11} y={sysBassTopY + LINE_SPACING * 1.7}>
                         {ts[0]}
                       </text>
-                      <text x={accoladeWidth - 11} y={BASS_TOP_Y + LINE_SPACING * 3.7}>
+                      <text x={accoladeWidth - 11} y={sysBassTopY + LINE_SPACING * 3.7}>
                         {ts[1]}
                       </text>
                     </g>
@@ -1673,9 +1841,9 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                     />
                     <line
                       x1="16"
-                      y1={BASS_TOP_Y + i * LINE_SPACING}
+                      y1={sysBassTopY + i * LINE_SPACING}
                       x2={SYSTEM_WIDTH}
-                      y2={BASS_TOP_Y + i * LINE_SPACING}
+                      y2={sysBassTopY + i * LINE_SPACING}
                       stroke={staveLineColor}
                       strokeWidth="1.2"
                       opacity={handMode === 'right' ? 0.45 : 1}
@@ -1692,7 +1860,6 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                     measureWidth,
                     isCurrent,
                     sortedNotes,
-                    pedalsInMeasure,
                     isLastOfPiece,
                     rightClef,
                     leftClef,
@@ -1700,22 +1867,30 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                     showLeftClefChange,
                     curTs,
                     showMeterChange,
+                    curKs,
+                    showKeyChange,
+                    keyChgWidth,
+                    showEndKeyChangeDoubleBar,
                     columns,
                     rhData,
                     lhData,
                     useRight8va,
+                    measNumY,
+                    waitArrowY,
+                    startBadgeTopY,
+                    tempoTextY,
                     playheadX,
                     marking,
                   } = m
 
                   const renderStaffLayer = (data: typeof rhData, hand: 'right' | 'left') => {
-                    const topY = hand === 'right' ? TREBLE_TOP_Y : BASS_TOP_Y
+                    const topY = hand === 'right' ? TREBLE_TOP_Y : sysBassTopY
                     const midLineY = topY + LINE_SPACING * 2
                     const cKey = (c: VoiceCluster) => `${c.hand}-${c.voice}-${c.tKey}`
 
                     return (
                       <g opacity={data.isHandActive ? 1 : 0.28}>
-                        {/* Rests */}
+                        {/* Rests (whole, half, quarter, eighth & sixteenth) */}
                         {data.rests.map((rest, rIdx) => (
                           <g key={`rest-${hand}-${mNum}-${rIdx}`} transform={`translate(${rest.x}, ${midLineY})`}>
                             {rest.kind === 'whole' && (
@@ -1727,14 +1902,22 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                             {rest.kind === 'quarter' && <path d={QUARTER_REST_PATH} fill={inkColor} />}
                             {rest.kind === 'eighth' && (
                               <g fill={inkColor} stroke={inkColor} strokeWidth="1.4">
-                                <circle cx="-2" cy="-3" r="2.2" />
+                                <circle cx="-2" cy="-3" r="2.1" />
                                 <path d="M 0 -2 Q 3 -1 3.5 -4 L -1 9" fill="none" />
+                              </g>
+                            )}
+                            {rest.kind === 'sixteenth' && (
+                              <g fill={inkColor} stroke={inkColor} strokeWidth="1.35">
+                                <circle cx="-2.2" cy="-4" r="1.9" />
+                                <circle cx="-3.6" cy="2" r="1.9" />
+                                <path d="M -0.2 -3 Q 2.8 -2 3.3 -5 L -2.2 11" fill="none" />
+                                <path d="M -1.6 3 Q 1.4 4 1.9 1" fill="none" />
                               </g>
                             )}
                           </g>
                         ))}
 
-                        {/* Horizontal Beams (Primary + Secondary 16th/32nd Beams + Triplet '3') */}
+                        {/* Horizontal Beams */}
                         {data.beamGroups.map((bg, bgIdx) => {
                           const first = bg.clusters[0]
                           const last = bg.clusters[bg.clusters.length - 1]
@@ -1751,7 +1934,7 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                               if (hasLvl && segStart === -1) segStart = i
                               if ((!hasLvl || i === bg.clusters.length - 1) && segStart !== -1) {
                                 const segEnd = hasLvl ? i : i - 1
-                                const offset = dir * (level - 1) * 5.2
+                                const offset = dir * (level - 1) * 5.0
                                 if (segStart === segEnd) {
                                   const c = bg.clusters[segStart]
                                   const stubDir = segStart === bg.clusters.length - 1 ? -1 : 1
@@ -1828,23 +2011,28 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                         {data.clusters.map((cluster) => {
                           const isBeamed = data.beamedClusterIds.has(cKey(cluster))
                           const hasDisplacedRight = cluster.notes.some((n) => n.xOffset > 0)
-                          const dotBaseX = cluster.x + (hasDisplacedRight ? 18 : 9.2)
+                          const dotBaseX = cluster.x + (hasDisplacedRight ? 18 : 9.4)
+                          const placedDotYs: number[] = []
+                          const minAccX = cluster.notes.reduce(
+                            (mn, pn) => (pn.accidental ? Math.min(mn, pn.accidentalXOffset) : mn),
+                            0
+                          )
 
                           return (
                             <g key={`vc-${hand}-${mNum}-${cluster.voice}-${cluster.tKey}`}>
-                              {/* Single precise WAIT target pointer */}
+                              {/* Single WAIT pointer (automatically clears high treble ledger lines!) */}
                               {cluster.isExpected &&
                                 (hand === 'right' ||
                                   handMode === 'left' ||
                                   !columns[cluster.colIndex]?.right.length) && (
                                   <g>
                                     <polygon
-                                      points={`${cluster.x},${TREBLE_TOP_Y - 22} ${cluster.x - 4},${TREBLE_TOP_Y - 29} ${cluster.x + 4},${TREBLE_TOP_Y - 29}`}
+                                      points={`${cluster.x},${waitArrowY} ${cluster.x - 4},${waitArrowY - 7} ${cluster.x + 4},${waitArrowY - 7}`}
                                       fill="#f59e0b"
                                     />
                                     <text
                                       x={cluster.x}
-                                      y={TREBLE_TOP_Y - 31.5}
+                                      y={waitArrowY - 9.5}
                                       fontSize="8"
                                       fontWeight="900"
                                       fontFamily="sans-serif"
@@ -1855,6 +2043,32 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                                     </text>
                                   </g>
                                 )}
+
+                              {/* Rolled Arpeggio Wavy Line (e.g. Test Drive M.1!) */}
+                              {cluster.isArpeggio && (
+                                <ArpeggioSquiggle
+                                  x={cluster.x + (minAccX < 0 ? minAccX - 7 : -13)}
+                                  topY={cluster.highestY}
+                                  bottomY={cluster.lowestY}
+                                  color={cluster.color}
+                                />
+                              )}
+
+                              {/* Articulation Accent Wedge (>) */}
+                              {cluster.isAccent && (
+                                <path
+                                  d={
+                                    cluster.isStemUp
+                                      ? `M ${cluster.x - 5} ${cluster.lowestY + 9} L ${cluster.x + 5} ${cluster.lowestY + 12} L ${cluster.x - 5} ${cluster.lowestY + 15}`
+                                      : `M ${cluster.x - 5} ${cluster.highestY - 15} L ${cluster.x + 5} ${cluster.highestY - 12} L ${cluster.x - 5} ${cluster.highestY - 9}`
+                                  }
+                                  fill="none"
+                                  stroke={cluster.color}
+                                  strokeWidth="1.5"
+                                  strokeLinecap="round"
+                                  strokeLinejoin="round"
+                                />
+                              )}
 
                               {/* Stem */}
                               {cluster.rhythm.hasStem && (
@@ -1892,21 +2106,29 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                                 </g>
                               )}
 
-                              {/* Noteheads, Ledger Lines, Vector Accidentals, Dots, Ties & Fingerings */}
+                              {/* Noteheads, Ledger Lines, Accidentals, Dots, Ties & Fingerings */}
                               {cluster.notes.map((pn, nIdx) => {
                                 const nx = cluster.x + pn.xOffset
                                 const ny = pn.y
-                                const ledgers = getLedgerLines(ny, hand)
+                                const ledgers = getLedgerLinesAt(ny, topY)
                                 const isWholeNote = cluster.rhythm.kind === 'whole'
                                 const isHollow = cluster.rhythm.hollow
                                 const distFromTop = ny - topY
                                 const isOnLine =
                                   Math.abs(Math.round(distFromTop / LINE_SPACING) * LINE_SPACING - distFromTop) < 1.2
-                                const dotY = isOnLine ? ny - 3.2 : ny
+                                let dotY = isOnLine ? ny - 3.4 : ny
+                                if (cluster.rhythm.dots > 0 && placedDotYs.some((py) => Math.abs(py - dotY) < 4)) {
+                                  dotY = ny + 3.4
+                                }
+                                if (cluster.rhythm.dots > 0) placedDotYs.push(dotY)
+                                // Chord tie direction: upper notes curve UP, bottom note curves DOWN
+                                const tieCurvesUp =
+                                  cluster.notes.length > 1
+                                    ? nIdx >= Math.ceil(cluster.notes.length / 2)
+                                    : !cluster.isStemUp
 
                                 return (
                                   <g key={`note-${pn.note.id}`}>
-                                    {/* Ledger Lines */}
                                     {ledgers.map((ly, lIdx) => (
                                       <line
                                         key={`leg-${pn.note.id}-${lIdx}`}
@@ -1919,7 +2141,6 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                                       />
                                     ))}
 
-                                    {/* Crisp Vector Accidental (♯, ♭, ♮) */}
                                     {pn.accidental && (
                                       <VectorAccidental
                                         type={pn.accidental}
@@ -1930,7 +2151,6 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                                       />
                                     )}
 
-                                    {/* Pulsing halo around awaited notehead */}
                                     {cluster.isExpected && expectedNotes.includes(pn.note.midi) && (
                                       <ellipse
                                         cx={nx}
@@ -1944,7 +2164,6 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                                       />
                                     )}
 
-                                    {/* Notehead */}
                                     {isWholeNote ? (
                                       <g>
                                         <ellipse
@@ -1980,18 +2199,17 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                                       />
                                     )}
 
-                                    {/* Augmentation Dot */}
                                     {cluster.rhythm.dots > 0 && (
                                       <circle cx={dotBaseX} cy={dotY} r="1.95" fill={cluster.color} />
                                     )}
 
-                                    {/* Curved Tie Arc across barline for genuinely sustained notes */}
+                                    {/* Outgoing Tie Arc across barline */}
                                     {pn.tiedForward && (
                                       <path
                                         d={
-                                          cluster.isStemUp
-                                            ? `M ${nx + 6} ${ny + 3.5} Q ${nx + 14} ${ny + 9.5} ${Math.min(mEndX + 8, nx + 24)} ${ny + 3.5}`
-                                            : `M ${nx + 6} ${ny - 3.5} Q ${nx + 14} ${ny - 9.5} ${Math.min(mEndX + 8, nx + 24)} ${ny - 3.5}`
+                                          tieCurvesUp
+                                            ? `M ${nx + 6} ${ny - 3.5} Q ${Math.min(mEndX + 2, nx + 16)} ${ny - 9.5} ${Math.min(mEndX + 9, nx + 26)} ${ny - 3.5}`
+                                            : `M ${nx + 6} ${ny + 3.5} Q ${Math.min(mEndX + 2, nx + 16)} ${ny + 9.5} ${Math.min(mEndX + 9, nx + 26)} ${ny + 3.5}`
                                         }
                                         fill="none"
                                         stroke={cluster.color}
@@ -2000,7 +2218,21 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                                       />
                                     )}
 
-                                    {/* Staccato Dot */}
+                                    {/* Incoming Tie Arc from previous barline/system */}
+                                    {pn.tiedBackward && (
+                                      <path
+                                        d={
+                                          tieCurvesUp
+                                            ? `M ${Math.max(mStartX - 6, nx - 18)} ${ny - 3.5} Q ${nx - 11} ${ny - 9} ${nx - 6} ${ny - 3.5}`
+                                            : `M ${Math.max(mStartX - 6, nx - 18)} ${ny + 3.5} Q ${nx - 11} ${ny + 9} ${nx - 6} ${ny + 3.5}`
+                                        }
+                                        fill="none"
+                                        stroke={cluster.color}
+                                        strokeWidth="1.35"
+                                        strokeLinecap="round"
+                                      />
+                                    )}
+
                                     {pn.note.isStaccato &&
                                       nIdx === (cluster.isStemUp ? 0 : cluster.notes.length - 1) && (
                                         <circle
@@ -2011,7 +2243,6 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                                         />
                                       )}
 
-                                    {/* Fingering Number (1–5) cleanly clearing BOTH noteheads AND beams/stems! */}
                                     {showFingering &&
                                       pn.note.finger &&
                                       ((hand === 'right' && nIdx === cluster.notes.length - 1 && cluster.voice === 1) ||
@@ -2028,7 +2259,7 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                                               : Math.min(
                                                   dynamicPedalY - 6,
                                                   Math.max(
-                                                    BASS_BOTTOM_Y + 13,
+                                                    sysBassBottomY + 13,
                                                     ny + 14,
                                                     !cluster.isStemUp ? cluster.stemEndY + 11 : ny + 14
                                                   )
@@ -2061,14 +2292,14 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                         if (sortedNotes[0]) onSeek(sortedNotes[0].startTime)
                       }}
                     >
-                      {/* Loop Range Highlight & Bracket */}
+                      {/* Loop Range Highlight */}
                       {isLooping && loopRange && mNum >= loopRange[0] && mNum <= loopRange[1] && (
                         <g>
                           <rect
                             x={mStartX}
                             y={TREBLE_TOP_Y - 12}
                             width={measureWidth}
-                            height={BASS_BOTTOM_Y - TREBLE_TOP_Y + 20}
+                            height={sysBassBottomY - TREBLE_TOP_Y + 20}
                             fill={isDark ? 'rgba(59, 130, 246, 0.08)' : 'rgba(59, 130, 246, 0.05)'}
                             stroke={isDark ? 'rgba(59, 130, 246, 0.3)' : 'rgba(59, 130, 246, 0.25)'}
                             strokeWidth="1"
@@ -2076,47 +2307,25 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                             rx="4"
                           />
                           {mNum === loopRange[0] && (
-                            <text
-                              x={mStartX + 4}
-                              y={TREBLE_TOP_Y - 14}
-                              fill="#3b82f6"
-                              fontFamily="monospace"
-                              fontSize="8"
-                              fontWeight="bold"
-                            >
+                            <text x={mStartX + 4} y={TREBLE_TOP_Y - 14} fill="#3b82f6" fontFamily="monospace" fontSize="8" fontWeight="bold">
                               ⟲ LOOP START
                             </text>
                           )}
                           {mNum === loopRange[1] && (
-                            <text
-                              x={mEndX - 4}
-                              y={TREBLE_TOP_Y - 14}
-                              fill="#3b82f6"
-                              fontFamily="monospace"
-                              fontSize="8"
-                              fontWeight="bold"
-                              textAnchor="end"
-                            >
+                            <text x={mEndX - 4} y={TREBLE_TOP_Y - 14} fill="#3b82f6" fontFamily="monospace" fontSize="8" fontWeight="bold" textAnchor="end">
                               LOOP END ⟲
                             </text>
                           )}
                         </g>
                       )}
 
-                      {/* Designated Start Measure Badge */}
+                      {/* Start Measure Badge (Collision-free above high treble notes & WAIT badge!) */}
                       {mNum === startMeasure && (
                         <g>
-                          <rect
-                            x={mStartX + 2}
-                            y={TREBLE_TOP_Y - 54}
-                            width={68}
-                            height={15}
-                            rx={4}
-                            fill="#f59e0b"
-                          />
+                          <rect x={mStartX + 2} y={startBadgeTopY} width={68} height={15} rx={4} fill="#f59e0b" />
                           <text
                             x={mStartX + 36}
-                            y={TREBLE_TOP_Y - 43.5}
+                            y={startBadgeTopY + 10.5}
                             fill="#09090b"
                             fontFamily="monospace"
                             fontSize="8.5"
@@ -2128,19 +2337,19 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                         </g>
                       )}
 
-                      {/* Active Measure Background Wash */}
+                      {/* Active Measure Wash */}
                       {isCurrent && (
                         <rect
                           x={mStartX}
                           y={TREBLE_TOP_Y - 8}
                           width={measureWidth}
-                          height={BASS_BOTTOM_Y - TREBLE_TOP_Y + 16}
+                          height={sysBassBottomY - TREBLE_TOP_Y + 16}
                           fill={isDark ? 'rgba(245, 158, 11, 0.12)' : 'rgba(245, 158, 11, 0.08)'}
                           rx="4"
                         />
                       )}
 
-                      {/* Automatic 8va Octave Bracket positioned cleanly above highest note/stem in bar */}
+                      {/* Automatic 8va Octave Bracket */}
                       {useRight8va && (() => {
                         const rhHighY = rhData.clusters.length
                           ? Math.min(...rhData.clusters.map((c) => Math.min(c.highestY - 12, c.isStemUp ? c.stemEndY - 8 : c.highestY - 12)))
@@ -2148,39 +2357,16 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                         const octY = Math.min(TREBLE_TOP_Y - 26, rhHighY - 4)
                         return (
                           <g>
-                            <text
-                              x={mStartX + 24}
-                              y={octY + 3.5}
-                              fontSize="10"
-                              fontFamily="serif"
-                              fontStyle="italic"
-                              fontWeight="bold"
-                              fill={dimInkColor}
-                            >
+                            <text x={mStartX + 24} y={octY + 3.5} fontSize="10" fontFamily="serif" fontStyle="italic" fontWeight="bold" fill={dimInkColor}>
                               8va
                             </text>
-                            <line
-                              x1={mStartX + 43}
-                              y1={octY}
-                              x2={mEndX - 6}
-                              y2={octY}
-                              stroke={dimInkColor}
-                              strokeWidth="1.1"
-                              strokeDasharray="3 2.5"
-                            />
-                            <line
-                              x1={mEndX - 6}
-                              y1={octY}
-                              x2={mEndX - 6}
-                              y2={octY + 7}
-                              stroke={dimInkColor}
-                              strokeWidth="1.1"
-                            />
+                            <line x1={mStartX + 43} y1={octY} x2={mEndX - 6} y2={octY} stroke={dimInkColor} strokeWidth="1.1" strokeDasharray="3 2.5" />
+                            <line x1={mEndX - 6} y1={octY} x2={mEndX - 6} y2={octY + 7} stroke={dimInkColor} strokeWidth="1.1" />
                           </g>
                         )
                       })()}
 
-                      {/* Measure Number Touch Target */}
+                      {/* Measure Number Touch Target (Dynamically raised above high treble ledger lines!) */}
                       <g
                         onClick={(e) => {
                           e.stopPropagation()
@@ -2191,15 +2377,15 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                       >
                         <rect
                           x={mStartX}
-                          y={TREBLE_TOP_Y - 24}
+                          y={measNumY - 12}
                           width={34}
-                          height={20}
+                          height={18}
                           rx={4}
                           fill={mNum === startMeasure ? 'rgba(245, 158, 11, 0.18)' : 'transparent'}
                         />
                         <text
                           x={mStartX + 5}
-                          y={TREBLE_TOP_Y - 10}
+                          y={measNumY}
                           fill={mNum === startMeasure ? '#f59e0b' : dimInkColor}
                           fontFamily="monospace"
                           fontSize="10"
@@ -2211,31 +2397,32 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
 
                       {/* Tempo Heading Above Staff */}
                       {marking?.tempo && (
-                        <text
-                          x={mStartX + (mNum === startMeasure ? 76 : 26)}
-                          y={TREBLE_TOP_Y - 43}
-                          fontSize="11.5"
-                          fontFamily="serif"
-                          fontWeight="800"
-                          fill={inkColor}
-                        >
+                        <text x={mStartX + (mNum === startMeasure ? 76 : 26)} y={tempoTextY} fontSize="11.5" fontFamily="serif" fontWeight="800" fill={inkColor}>
                           {marking.tempo}
                         </text>
                       )}
 
-                      {/* Mid-Piece Time Signature Change */}
+                      {/* Mid-System Key Signature Change (e.g. HTTYD M.54 E Major 4 sharps!) */}
+                      {showKeyChange && (
+                        <g>
+                          {renderKeySignatureAt(curKs, TREBLE_TOP_Y, rightClef, mStartX + 8, `m-${mNum}-kr`)}
+                          {renderKeySignatureAt(curKs, sysBassTopY, leftClef, mStartX + 8, `m-${mNum}-kl`)}
+                        </g>
+                      )}
+
+                      {/* Mid-Piece Time Signature Change (e.g. Ballade 6/4, HTTYD 2/4 & 7/8!) */}
                       {showMeterChange && (
                         <g fill={inkColor} fontFamily="serif" fontWeight="900" fontSize="15" textAnchor="middle">
-                          <text x={mStartX + 12} y={TREBLE_TOP_Y + LINE_SPACING * 1.7}>
+                          <text x={mStartX + 12 + (showKeyChange ? keyChgWidth : 0)} y={TREBLE_TOP_Y + LINE_SPACING * 1.7}>
                             {curTs[0]}
                           </text>
-                          <text x={mStartX + 12} y={TREBLE_TOP_Y + LINE_SPACING * 3.7}>
+                          <text x={mStartX + 12 + (showKeyChange ? keyChgWidth : 0)} y={TREBLE_TOP_Y + LINE_SPACING * 3.7}>
                             {curTs[1]}
                           </text>
-                          <text x={mStartX + 12} y={BASS_TOP_Y + LINE_SPACING * 1.7}>
+                          <text x={mStartX + 12 + (showKeyChange ? keyChgWidth : 0)} y={sysBassTopY + LINE_SPACING * 1.7}>
                             {curTs[0]}
                           </text>
-                          <text x={mStartX + 12} y={BASS_TOP_Y + LINE_SPACING * 3.7}>
+                          <text x={mStartX + 12 + (showKeyChange ? keyChgWidth : 0)} y={sysBassTopY + LINE_SPACING * 3.7}>
                             {curTs[1]}
                           </text>
                         </g>
@@ -2250,47 +2437,31 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                         ))}
                       {showLeftClefChange &&
                         (leftClef === 'treble' ? (
-                          <TrebleClefGlyph x={mStartX + 4} topY={BASS_TOP_Y + 3} color={inkColor} scale={0.78} />
+                          <TrebleClefGlyph x={mStartX + 4} topY={sysBassTopY + 3} color={inkColor} scale={0.78} />
                         ) : (
-                          <BassClefGlyph x={mStartX + 4} topY={BASS_TOP_Y + 2} color={inkColor} scale={0.82} />
+                          <BassClefGlyph x={mStartX + 4} topY={sysBassTopY + 2} color={inkColor} scale={0.82} />
                         ))}
 
-                      {/* Barlines */}
+                      {/* Barlines (Final thick double, Key-Change double, or single barline) */}
                       {isLastOfPiece ? (
                         <g>
-                          <line
-                            x1={mEndX - 4}
-                            y1={TREBLE_TOP_Y}
-                            x2={mEndX - 4}
-                            y2={BASS_BOTTOM_Y}
-                            stroke={barlineColor}
-                            strokeWidth="1.2"
-                          />
-                          <line
-                            x1={mEndX - 1}
-                            y1={TREBLE_TOP_Y}
-                            x2={mEndX - 1}
-                            y2={BASS_BOTTOM_Y}
-                            stroke={barlineColor}
-                            strokeWidth="3.2"
-                          />
+                          <line x1={mEndX - 4} y1={TREBLE_TOP_Y} x2={mEndX - 4} y2={sysBassBottomY} stroke={barlineColor} strokeWidth="1.2" />
+                          <line x1={mEndX - 1} y1={TREBLE_TOP_Y} x2={mEndX - 1} y2={sysBassBottomY} stroke={barlineColor} strokeWidth="3.2" />
+                        </g>
+                      ) : showEndKeyChangeDoubleBar ? (
+                        <g>
+                          <line x1={mEndX - 3.5} y1={TREBLE_TOP_Y} x2={mEndX - 3.5} y2={sysBassBottomY} stroke={barlineColor} strokeWidth="1.2" />
+                          <line x1={mEndX} y1={TREBLE_TOP_Y} x2={mEndX} y2={sysBassBottomY} stroke={barlineColor} strokeWidth="1.4" />
                         </g>
                       ) : (
-                        <line
-                          x1={mEndX}
-                          y1={TREBLE_TOP_Y}
-                          x2={mEndX}
-                          y2={BASS_BOTTOM_Y}
-                          stroke={barlineColor}
-                          strokeWidth="1.3"
-                        />
+                        <line x1={mEndX} y1={TREBLE_TOP_Y} x2={mEndX} y2={sysBassBottomY} stroke={barlineColor} strokeWidth="1.3" />
                       )}
 
-                      {/* Authentic Dynamic & Expression Markings */}
+                      {/* Dynamics & Expression */}
                       {(marking?.dynamic || marking?.expression) && (
                         <text
                           x={mStartX + (showMeterChange ? 26 : 10)}
-                          y={INTER_STAFF_MID_Y + 4}
+                          y={sysInterMidY + 4}
                           fontSize="11.5"
                           fontFamily="serif"
                           fontStyle="italic"
@@ -2300,17 +2471,16 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                           {marking.dynamic || ''}
                           {marking.dynamic && marking.expression ? ' ' : ''}
                           {marking.expression ? (
-                            <tspan fontWeight="600" fontSize="10.5">
+                            <tspan fontWeight="600" fontSize="10.2">
                               {marking.expression}
                             </tspan>
                           ) : null}
                         </text>
                       )}
 
-                      {/* Decrescendo / Crescendo Hairpins */}
                       {marking?.hairpin === 'decresc' && (
                         <path
-                          d={`M ${mStartX + 18} ${INTER_STAFF_MID_Y - 4} L ${mEndX - 14} ${INTER_STAFF_MID_Y + 1} L ${mStartX + 18} ${INTER_STAFF_MID_Y + 6}`}
+                          d={`M ${mStartX + 18} ${sysInterMidY - 4} L ${mEndX - 14} ${sysInterMidY + 1} L ${mStartX + 18} ${sysInterMidY + 6}`}
                           fill="none"
                           stroke={isDark ? '#fbbf24' : '#854d0e'}
                           strokeWidth="1.2"
@@ -2318,70 +2488,45 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                       )}
                       {marking?.hairpin === 'cresc' && (
                         <path
-                          d={`M ${mEndX - 14} ${INTER_STAFF_MID_Y - 4} L ${mStartX + 18} ${INTER_STAFF_MID_Y + 1} L ${mEndX - 14} ${INTER_STAFF_MID_Y + 6}`}
+                          d={`M ${mEndX - 14} ${sysInterMidY - 4} L ${mStartX + 18} ${sysInterMidY + 1} L ${mEndX - 14} ${sysInterMidY + 6}`}
                           fill="none"
                           stroke={isDark ? '#fbbf24' : '#854d0e'}
                           strokeWidth="1.2"
                         />
                       )}
 
-                      {/* Engraved Right Hand & Left Hand Notation Layers */}
+                      {/* Engraved Right Hand & Left Hand Notation */}
                       {renderStaffLayer(rhData, 'right')}
                       {renderStaffLayer(lhData, 'left')}
-
-                      {/* Dynamically Positioned Damper Pedal Markings (ZERO bass note collision!) */}
-                      {pedalsInMeasure.length > 0 && (
-                        <g>
-                          <text
-                            x={mStartX + 10}
-                            y={dynamicPedalY + 10}
-                            fontFamily="serif"
-                            fontStyle="italic"
-                            fontWeight="bold"
-                            fontSize="12"
-                            fill={dimInkColor}
-                          >
-                            Ped.
-                          </text>
-                          <line
-                            x1={mStartX + 38}
-                            y1={dynamicPedalY + 6}
-                            x2={mEndX - 14}
-                            y2={dynamicPedalY + 6}
-                            stroke={dimInkColor}
-                            strokeWidth="1.1"
-                          />
-                          <text
-                            x={mEndX - 8}
-                            y={dynamicPedalY + 10}
-                            fontFamily="serif"
-                            fontSize="11"
-                            fill={dimInkColor}
-                            textAnchor="middle"
-                          >
-                            *
-                          </text>
-                        </g>
-                      )}
 
                       {/* Flow Mode Real-Time Playhead Sweep */}
                       {isCurrent && !isWaitMode && sortedNotes.length > 0 && (
                         <g>
-                          <line
-                            x1={playheadX}
-                            y1={TREBLE_TOP_Y - 8}
-                            x2={playheadX}
-                            y2={BASS_BOTTOM_Y + 12}
-                            stroke="#f59e0b"
-                            strokeWidth="2.2"
-                          />
+                          <line x1={playheadX} y1={TREBLE_TOP_Y - 8} x2={playheadX} y2={sysBassBottomY + 12} stroke="#f59e0b" strokeWidth="2.2" />
                           <circle cx={playheadX} cy={TREBLE_TOP_Y - 8} r="3.5" fill="#f59e0b" />
-                          <circle cx={playheadX} cy={BASS_BOTTOM_Y + 12} r="3.5" fill="#f59e0b" />
+                          <circle cx={playheadX} cy={sysBassBottomY + 12} r="3.5" fill="#f59e0b" />
                         </g>
                       )}
                     </g>
                   )
                 })}
+
+                {/* Authentic Multi-Span Angled Pedal Brackets (Matches MuseScore / Henle / Test Drive PDF!) */}
+                {systemPedalBrackets.map((pb, pIdx) => (
+                  <g key={`ped-b-${system.systemIndex}-${pIdx}`}>
+                    <path
+                      d={
+                        `${pb.startsHere ? `M ${pb.x1} ${dynamicPedalY} L ${pb.x1} ${dynamicPedalY + 8}` : `M ${pb.x1} ${dynamicPedalY + 8}`}` +
+                        ` L ${pb.x2} ${dynamicPedalY + 8}` +
+                        `${pb.endsHere ? ` L ${pb.x2} ${dynamicPedalY}` : ''}`
+                      }
+                      fill="none"
+                      stroke={pb.isHalf ? '#0ea5e9' : dimInkColor}
+                      strokeWidth="1.15"
+                      strokeDasharray={pb.isHalf ? '4 2' : undefined}
+                    />
+                  </g>
+                ))}
               </svg>
             </div>
           )

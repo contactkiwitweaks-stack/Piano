@@ -16,6 +16,7 @@ export interface NoteEvent {
   isAccent?: boolean
   isStaccato?: boolean
   isTriplet?: boolean
+  isArpeggio?: boolean
   tieToNext?: boolean
 }
 
@@ -33,7 +34,7 @@ export interface MasterclassAnnotation {
   measureRange: [number, number]
   title: string
   germanTerm?: string // e.g. "Übergang", "Klangfarbe", "Gewichtsverlagerung"
-  category: 'transition' | 'pedal' | 'fingering' | 'tone-color' | 'rubato'
+  category: 'transition' | 'pedal' | 'fingering' | 'tone-color' | 'rubato' | 'rhythm'
   instruction: string
   pedalGuidance?: {
     action: 'catch' | 'full-hold' | 'flutter' | 'clear'
@@ -68,6 +69,7 @@ export interface Piece {
   composer: string
   opus?: string
   key: string
+  keySignatureChanges?: { measure: number; key: string }[]
   timeSignature: [number, number]
   timeSignatureChanges?: { measure: number; timeSignature: [number, number] }[]
   leftHandClef?: 'bass' | 'treble'
