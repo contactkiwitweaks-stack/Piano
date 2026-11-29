@@ -108,6 +108,7 @@ export function App() {
   // Hardware MIDI State
   const [midiState, setMidiState] = useState<MidiInputState>(MidiManager.getInstance().getState())
   const [wrongNoteMidi, setWrongNoteMidi] = useState<number | null>(null)
+  const [activeWaitMidis, setActiveWaitMidis] = useState<number[]>([])
 
   // Metronome & Speed Ramp state
   const [isMetronomeOn, setIsMetronomeOn] = useState<boolean>(false)
@@ -252,6 +253,7 @@ export function App() {
     consumedNoteStrikeTimeRef.current.clear()
     lastNoteStrikeTimeRef.current.clear()
     expectedWaitMidisRef.current = []
+    setActiveWaitMidis((prev) => (prev.length === 0 ? prev : []))
     AcousticNoteRecognizer.getInstance().clearTargetNotes()
     performanceBufferRef.current = []
     lastMetronomeBeatRef.current = -1
@@ -273,19 +275,22 @@ export function App() {
   // Calculate upcoming expected notes for Wait-for-Note Mode target highlight
   const expectedNotes = useMemo<number[]>(() => {
     if (!isWaitMode || !activePiece) return []
-    if (expectedWaitMidisRef.current.length > 0) {
-      return [...expectedWaitMidisRef.current]
+    if (activeWaitMidis.length > 0) {
+      return activeWaitMidis
     }
-    const notesAtCurrentTime = activePiece.notes.filter(
-      (n) => n.startTime >= currentTime - 0.08 && n.startTime <= currentTime + 0.18
-    )
-    const filteredByHand = notesAtCurrentTime.filter((n) => {
+    const matchingHandNotes = activePiece.notes.filter((n) => {
       if (handMode === 'right') return n.hand === 'right'
       if (handMode === 'left') return n.hand === 'left'
       return true
     })
-    return filteredByHand.map((n) => n.midi)
-  }, [isWaitMode, activePiece, currentTime, handMode])
+    if (matchingHandNotes.length === 0) return []
+    // Pick the single active/upcoming chord slot (prevents grabbing 2-3 sequential 16ths in fast pieces!)
+    const leader =
+      matchingHandNotes.find((n) => n.startTime >= currentTime - 0.045) ||
+      matchingHandNotes[matchingHandNotes.length - 1]
+    const chordSlot = matchingHandNotes.filter((n) => Math.abs(n.startTime - leader.startTime) <= 0.04)
+    return Array.from(new Set(chordSlot.map((n) => n.midi)))
+  }, [isWaitMode, activePiece, activeWaitMidis, currentTime, handMode])
 
   const triggerWrongNoteAlert = useCallback((midi: number) => {
     setWrongNoteMidi(midi)
@@ -720,8 +725,18 @@ export function App() {
               }
 
               if (!allHit) {
+                // Snap time onto the active awaited chord so barlines & slow Adagio tempos stay 100% locked!
+                if (upcomingLeader.startTime > prevTime && upcomingLeader.startTime - prevTime <= 0.14) {
+                  currentTimeRef.current = upcomingLeader.startTime
+                  setCurrentTime(upcomingLeader.startTime)
+                }
                 // Playhead is at the chord, hold and wait for player's fingers!
                 expectedWaitMidisRef.current = expectedMidis
+                setActiveWaitMidis((prev) =>
+                  prev.length === expectedMidis.length && prev.every((m, idx) => m === expectedMidis[idx])
+                    ? prev
+                    : [...expectedMidis]
+                )
                 AcousticNoteRecognizer.getInstance().setTargetNotes(expectedMidis)
                 PassivePracticeCoach.getInstance().markWaitingForChord(
                   activePiece.id,
@@ -757,6 +772,7 @@ export function App() {
               }
               hitWaitNotesRef.current.clear()
               expectedWaitMidisRef.current = []
+              setActiveWaitMidis((prev) => (prev.length === 0 ? prev : []))
               AcousticNoteRecognizer.getInstance().clearTargetNotes()
 
               // Elastic forward leap: sync cursor with player's performance

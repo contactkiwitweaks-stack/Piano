@@ -24,9 +24,33 @@ import queenBohemianScore from '../data/scores/queen-bohemian-rhapsody.json'
 import franzBehrFrenchChildsSongScore from '../data/scores/franz-behr-french-childs-song.json'
 import httydTestDriveScore from '../data/scores/httyd-test-drive.json'
 import champagneCoastScore from '../data/scores/blood-orange-champagne-coast.json'
+import beethovenMoonlightScore from '../data/scores/beethoven-moonlight-1.json'
+import beethovenVirusScore from '../data/scores/beethoven-virus.json'
 
 export class LibraryRepository {
   private static catalog: LibraryPieceSummary[] = [
+    {
+      id: 'beethoven-virus',
+      title: 'Beethoven Virus',
+      composer: 'BanYa & Diana Boncheva (arr. Beethoven Op. 13)',
+      opus: 'Pump It Up • Pathétique Rondo',
+      difficulty: 8,
+      key: 'A minor',
+      period: 'Contemporary',
+      durationSeconds: 204,
+      coverColor: 'from-rose-600 via-purple-950 to-zinc-950',
+      coverImage: '/images/covers/beethoven-virus.svg',
+      badge: 'Virtuoso Dance Viral',
+      quote: 'High-voltage concert piano arrangement of Beethoven Virus: pumping ostinato bass, fiery dance beat, and explosive Pathétique Rondo virtuosity across 119 measures.',
+      availableEditions: [
+        {
+          id: 'urtext',
+          name: 'BanYa & Diana Boncheva Concert Edition',
+          year: '2000 / Complete Solo Score',
+          description: 'Official 3,062-note concert solo transcription: complete 119-measure score with martellato bass ostinato, driving dance cadenza, and authentic Pathétique Rondo virtuosity.',
+        },
+      ],
+    },
     {
       id: 'blood-orange-champagne-coast',
       title: 'Champagne Coast',
@@ -519,17 +543,17 @@ export class LibraryRepository {
       difficulty: 5,
       key: 'C# minor',
       period: 'Classical',
-      durationSeconds: 362,
+      durationSeconds: 307,
       coverColor: 'from-indigo-600 via-blue-900 to-zinc-950',
       coverImage: '/images/covers/beethoven-moonlight-1.svg',
-      badge: 'Immortal Adagio',
-      quote: 'Delicate undulating triplets and singing soprano melody beneath a silver moon.',
+      badge: 'Urtext Canonical Adagio',
+      quote: 'Delicate undulating triplets and singing soprano melody beneath a silver moon. Authentic 69-measure Urtext score.',
       availableEditions: [
         {
           id: 'urtext',
           name: 'Henle Urtext',
-          year: '1801 / Authentic MIDI',
-          description: 'The immortal Adagio sostenuto: delicate undulating triplets, singing soprano melody, and haunting nocturnal resonance (1,144 notes complete, 154 damper pedals).',
+          year: '1801 / Canonical Score',
+          description: 'Official 69-measure Urtext score: 1,142 notes, RH eighth-note triplets and singing soprano melody, LH bass octaves, and authentic senza sordini sustain pedaling.',
         },
       ],
     },
@@ -910,6 +934,12 @@ export class LibraryRepository {
     }
     if (pieceId === 'blood-orange-champagne-coast') {
       return champagneCoastScore as unknown as Piece
+    }
+    if (pieceId === 'beethoven-moonlight-1') {
+      return beethovenMoonlightScore as unknown as Piece
+    }
+    if (pieceId === 'beethoven-virus') {
+      return beethovenVirusScore as unknown as Piece
     }
 
     // 1. Try loading complete pre-parsed canonical JSON score
