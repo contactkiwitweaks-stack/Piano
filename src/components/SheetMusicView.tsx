@@ -104,6 +104,7 @@ interface MeasureRest {
   durationBeats: number
   kind: 'whole' | 'half' | 'quarter' | 'eighth' | 'sixteenth'
   x: number
+  yOffset?: number
   hand: 'right' | 'left'
 }
 
@@ -568,8 +569,53 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
       mMap.get(m)!.push({ ...note })
     })
 
-    // Synthesize visual tied continuation notes across barlines (e.g. Test Drive M.17->18, M.42->43, M.69->70!)
+    // Decompose intra-bar compound durations (2.5 beats -> Half ⌒ Eighth, 3.5 -> Dotted-Half ⌒ Eighth)
+    // Matches authentic Urtext notation (e.g. Chopin Ballade No. 1 M.1 Half C2/C3 tied to Eighth!)
     const inferredSecPerQuarter = piece.tempoBpm > 0 ? 60 / piece.tempoBpm : 0.5
+    for (let m = 1; m <= maxM; m++) {
+      const curNotes = mMap.get(m)
+      if (!curNotes || curNotes.length === 0) continue
+      const [tsNum, tsDen] = getTimeSignatureForMeasure(m)
+      const beatScale = 4 / (tsDen || 4)
+      const qBeatsBar = tsNum * beatScale
+      const additions: VisualNoteEvent[] = []
+
+      for (const n of curNotes) {
+        if (n.isTieContinuation || n.tieToNext) continue
+        const nBeat = typeof n.beat === 'number' && n.beat >= 1 ? n.beat : 1
+        const rawBeats =
+          typeof n.durationBeats === 'number' && n.durationBeats > 0
+            ? n.durationBeats
+            : (n.duration || 0.3) / inferredSecPerQuarter
+        const remainingQBeats = Math.max(0.125, qBeatsBar - Math.max(0, nBeat - 1) * beatScale)
+        if (rawBeats <= remainingQBeats + 0.15) {
+          const isTwoAndHalf = Math.abs(rawBeats - 2.5) <= 0.14
+          const isThreeAndHalf = Math.abs(rawBeats - 3.5) <= 0.14
+          if (isTwoAndHalf || isThreeAndHalf) {
+            const firstQ = isThreeAndHalf ? 3.0 : 2.0
+            const tailQ = 0.5
+            n.durationBeats = firstQ
+            n.tieToNext = true
+            additions.push({
+              ...n,
+              id: `${n.id}-split-tie`,
+              beat: Math.round((nBeat + firstQ / beatScale) * 1000) / 1000,
+              startTime: n.startTime + firstQ * inferredSecPerQuarter,
+              duration: tailQ * inferredSecPerQuarter,
+              durationBeats: tailQ,
+              isArpeggio: false,
+              isAccent: false,
+              isTieContinuation: true,
+            })
+          }
+        }
+      }
+      if (additions.length > 0) {
+        curNotes.push(...additions)
+      }
+    }
+
+    // Synthesize visual tied continuation notes across barlines (e.g. Test Drive M.17->18, M.42->43, Ballade M.7->8!)
     for (let m = 1; m < maxM; m++) {
       const curNotes = mMap.get(m)
       if (!curNotes || curNotes.length === 0) continue
@@ -634,16 +680,44 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
     return { measuresMap: mMap, maxMeasure: maxM, measureNumbers: nums, measureStartTimes: startTimes }
   }, [piece.notes, piece.tempoBpm, getTimeSignatureForMeasure, getQuarterBeatsPerMeasure])
 
+  // Content-aware engraving line packer: keeps regular 4-bar lines on normal textures (e.g. Champagne Coast M.1-8)
+  // while automatically giving ultra-dense 32nd-note cadenza / polyphonic bars (e.g. Ballade M.32-33) 2-3 bars/line!
   const systems = useMemo(() => {
     const list: { systemIndex: number; measures: number[] }[] = []
-    for (let i = 0; i < measureNumbers.length; i += measuresPerSystem) {
-      list.push({
-        systemIndex: Math.floor(i / measuresPerSystem),
-        measures: measureNumbers.slice(i, i + measuresPerSystem),
-      })
+    const zoomScale =
+      measuresPerSystem >= 5 ? 1.16 : measuresPerSystem === 4 ? 1.0 : measuresPerSystem === 3 ? 0.78 : measuresPerSystem === 2 ? 0.56 : 0.34
+    const maxBudget = Math.round(900 * zoomScale)
+
+    let curMeasures: number[] = []
+    let curDemand = 0
+
+    for (let i = 0; i < measureNumbers.length; i++) {
+      const mNum = measureNumbers[i]
+      const notesInM = measuresMap.get(mNum) || []
+      const colSlots = new Set<number>()
+      notesInM.forEach((n) => colSlots.add(Math.round((n.beat || 1) * 12)))
+      const curTs = getTimeSignatureForMeasure(mNum)
+      const prevTs = mNum > 1 ? getTimeSignatureForMeasure(mNum - 1) : curTs
+      const meterExtra = mNum > 1 && (curTs[0] !== prevTs[0] || curTs[1] !== prevTs[1]) ? 32 : 0
+      const needPx = Math.max(155, Math.min(560, 72 + colSlots.size * 20 + meterExtra + (curTs[0] >= 6 && curTs[1] <= 4 ? 32 : 0)))
+
+      if (
+        curMeasures.length > 0 &&
+        (curMeasures.length >= measuresPerSystem || curDemand + needPx > maxBudget)
+      ) {
+        list.push({ systemIndex: list.length, measures: curMeasures })
+        curMeasures = [mNum]
+        curDemand = needPx
+      } else {
+        curMeasures.push(mNum)
+        curDemand += needPx
+      }
+    }
+    if (curMeasures.length > 0) {
+      list.push({ systemIndex: list.length, measures: curMeasures })
     }
     return list
-  }, [measureNumbers, measuresPerSystem])
+  }, [measureNumbers, measuresMap, measuresPerSystem, getTimeSignatureForMeasure])
 
   // Pinpoint exact awaited slot & measure in Wait Mode (works reliably at ANY tempo & across barlines!)
   const { expectedTargetTime, expectedTargetMeasure } = useMemo(() => {
@@ -685,8 +759,9 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
   }, [isWaitMode, expectedTargetMeasure, currentTime, measureNumbers, measureStartTimes])
 
   const currentSystemIndex = useMemo(() => {
-    return Math.max(0, Math.floor((currentMeasure - 1) / measuresPerSystem))
-  }, [currentMeasure, measuresPerSystem])
+    const found = systems.findIndex((s) => s.measures.includes(currentMeasure))
+    return found >= 0 ? found : 0
+  }, [currentMeasure, systems])
 
   const activeHeaderKey = useMemo(() => getKeySigForMeasure(currentMeasure).keyName, [getKeySigForMeasure, currentMeasure])
 
@@ -1047,9 +1122,10 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
             const prevR = mNum > 1 ? getClefForMeasure(mNum - 1, 'right') : rClef
             const prevL = mNum > 1 ? getClefForMeasure(mNum - 1, 'left') : lClef
             const clefChg = mIdx > 0 && (rClef !== prevR || lClef !== prevL)
-            const densityWeight = Math.max(1.0, Math.pow(Math.max(1, slotSet.size), 0.58))
+            // Density-weighted measure widths inside this system (scales gracefully even for 20-column cadenzas!)
+            const densityWeight = Math.max(1.0, Math.pow(Math.max(1, slotSet.size), 0.62))
             const padBoost = (meterChg ? 0.35 : 0) + (clefChg ? 0.35 : 0) + (keyChg ? 0.5 : 0)
-            return Math.min(3.8, densityWeight + padBoost)
+            return Math.min(5.2, densityWeight + padBoost)
           })
           const sumWeights = rawWeights.reduce((a, b) => a + b, 0) || 1
           const measureWidths = rawWeights.map((w) => (w / sumWeights) * availableMeasureWidth)
@@ -1166,31 +1242,62 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
 
             const columns = Array.from(colMap.values()).sort((a, b) => a.beat - b.beat || a.startTime - b.startTime)
 
-            columns.forEach((col) => {
-              const beatOffset = Math.max(0, col.beat - 1)
-              const ratio = Math.min(0.92, beatOffset / Math.max(1, nominalBeats))
-              col.x = mStartX + innerPaddingLeft + ratio * usableMeasureWidth
-            })
-
-            if (columns.length > 1) {
-              const minSpacing = Math.min(20, usableMeasureWidth / Math.max(columns.length, 1))
-              for (let i = 1; i < columns.length; i++) {
-                if (columns[i].x < columns[i - 1].x + minSpacing) {
-                  columns[i].x = columns[i - 1].x + minSpacing
-                }
-              }
-              const lastCol = columns[columns.length - 1]
+            if (columns.length > 0) {
+              // Reserve leading Beat-1 eighth/quarter rest gap if all active hand notes begin on off-beat >= 1.35 (e.g. Champagne Coast M.9-16!)
+              const earliestBeat = columns[0].beat
+              const startsWithRestPad = earliestBeat >= 1.35 && earliestBeat < 1.85 ? 16 : 0
+              const leftBase = mStartX + innerPaddingLeft + startsWithRestPad
               const maxAllowedX = mEndX - innerPaddingRight
-              if (lastCol.x > maxAllowedX) {
+              const spanAvail = Math.max(24, maxAllowedX - leftBase)
+
+              // Estimate minimum accidental/arpeggio left overhang per column
+              const colLeftClear = columns.map((col) => {
+                const countAccs = (arr: VisualNoteEvent[]) => {
+                  const uniquePcs = new Set<string>()
+                  let c = 0
+                  for (const n of arr) {
+                    const p = parseNotePitchForKey(n.noteName, n.midi, curKs)
+                    const keySigAcc = curKs.keySignatureMap[p.letter] ?? ''
+                    if (p.accidental !== keySigAcc) {
+                      const k = `${p.letter}:${p.octave}:${p.accidental}`
+                      if (!uniquePcs.has(k)) {
+                        uniquePcs.add(k)
+                        c++
+                      }
+                    }
+                  }
+                  return c
+                }
+                const maxAcc = Math.max(countAccs(col.right), countAccs(col.left))
+                const arpExtra = [...col.right, ...col.left].some((n) => Boolean(n.isArpeggio)) ? 10 : 0
+                return (maxAcc > 0 ? 11 + Math.min(2, maxAcc - 1) * 8 : 5) + arpExtra
+              })
+
+              // Position column 0 cleanly inside leftBase + clearance
+              const firstBeatRatio = Math.min(0.85, Math.max(0, earliestBeat - 1) / Math.max(1, nominalBeats))
+              columns[0].x = Math.max(leftBase + Math.max(0, colLeftClear[0] - 6), mStartX + innerPaddingLeft + firstBeatRatio * usableMeasureWidth)
+
+              // Proportional rhythmic spacing blended with strict minimum accidental clearance!
+              for (let i = 1; i < columns.length; i++) {
+                const beatOffset = Math.max(0, columns[i].beat - 1)
+                const propX = mStartX + innerPaddingLeft + Math.min(0.94, beatOffset / Math.max(1, nominalBeats)) * usableMeasureWidth
+                const minGap = Math.max(14, 9 + colLeftClear[i])
+                columns[i].x = Math.max(propX, columns[i - 1].x + minGap)
+              }
+
+              const lastCol = columns[columns.length - 1]
+              if (lastCol.x > maxAllowedX && columns.length > 1) {
                 const firstX = columns[0].x
                 const span = lastCol.x - firstX
-                const targetSpan = maxAllowedX - firstX
-                if (span > 0 && targetSpan > 0) {
+                const targetSpan = Math.max(12, maxAllowedX - firstX)
+                if (span > 0) {
                   const factor = targetSpan / span
                   for (let i = 1; i < columns.length; i++) {
                     columns[i].x = firstX + (columns[i].x - firstX) * factor
                   }
                 }
+              } else if (columns.length > 1 && lastCol.x < mEndX - innerPaddingRight - 8 && spanAvail > 60) {
+                // Keep exact proportional beat coordinates untouched when already comfortably inside measure
               }
             }
 
@@ -1631,10 +1738,97 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                 flushRun()
               }
 
-              // 4. Engraved Rests (whole, half, quarter, eighth & sixteenth — zero overlaps!)
+              // 4. Engraved Rests (whole, half, quarter, eighth & sixteenth — handles multi-voice & mid-bar offbeats cleanly!)
               const rests: MeasureRest[] = []
-              const handClusterXs = clusters.map((c) => c.x)
-              const hasCollisionAtX = (rx: number) => handClusterXs.some((cx) => Math.abs(cx - rx) < 12.5)
+              const voice1Clusters = clusters.filter((c) => c.voice === 1)
+              const voice2Clusters = clusters.filter((c) => c.voice === 2)
+              const hasRealSecondVoice = voice1Clusters.length > 0 && voice2Clusters.length > 0
+
+              const emitRestsForLane = (
+                laneClusters: VoiceCluster[],
+                laneNotes: VisualNoteEvent[],
+                yOff: number,
+                checkBeat1Collision: boolean
+              ) => {
+                const laneXs = laneClusters.map((c) => c.x)
+                const collidesLane = (rx: number) => laneXs.some((cx) => Math.abs(cx - rx) < 11.5)
+                const intervals = laneNotes.map((n) => {
+                  const bStart = Math.max(1, n.beat || 1)
+                  const bDur = resolveNoteRhythm(n, bStart).shape.beats / beatScaleFactor
+                  return [bStart, bStart + bDur] as [number, number]
+                })
+
+                // Check half-bar offbeat entries (e.g. Beat 1.5 in Champagne Coast M.9-16, Beat 4.5 in Ballade M.8/10/12!)
+                const firstBeat = Math.min(...laneNotes.map((n) => Math.max(1, n.beat || 1)))
+                if (curTs[1] === 8 && firstBeat >= 2.75) {
+                  const rx = mStartX + innerPaddingLeft - 4
+                  if (!collidesLane(rx)) rests.push({ beat: 1, durationBeats: 2, kind: 'quarter', x: rx, yOffset: yOff, hand })
+                } else if (curTs[1] === 8 && firstBeat >= 1.75) {
+                  const rx = mStartX + innerPaddingLeft - 4
+                  if (!collidesLane(rx)) rests.push({ beat: 1, durationBeats: 1, kind: 'eighth', x: rx, yOffset: yOff, hand })
+                } else if (firstBeat >= 1.35 && firstBeat < 1.85) {
+                  const rx = mStartX + innerPaddingLeft - 4
+                  if (!collidesLane(rx)) rests.push({ beat: 1, durationBeats: 0.5, kind: 'eighth', x: rx, yOffset: yOff, hand })
+                }
+
+                // Check mid-bar eighth rest before second half-bar pickup (e.g. Beat 4.5 in 6/4 Ballade M.8/10/12, Beat 3.5 in 4/4!)
+                const halfBarStart = nominalBeats === 6 ? 4 : nominalBeats === 4 ? 3 : -1
+                if (halfBarStart > 0) {
+                  const halfBeatCovered = intervals.some(([s, e]) => s <= halfBarStart + 0.15 && e > halfBarStart + 0.15)
+                  const hasOffbeatPickup = intervals.some(([s]) => s >= halfBarStart + 0.35 && s < halfBarStart + 0.85)
+                  if (!halfBeatCovered && hasOffbeatPickup) {
+                    const pickupCol = columns.find((col) => col.beat >= halfBarStart + 0.35 && col.beat < halfBarStart + 0.85)
+                    const rx = pickupCol
+                      ? Math.max(mStartX + innerPaddingLeft + 6, pickupCol.x - 16)
+                      : mStartX + innerPaddingLeft + ((halfBarStart - 1) / nominalBeats) * usableMeasureWidth
+                    if (!collidesLane(rx)) {
+                      rests.push({ beat: halfBarStart, durationBeats: 0.5, kind: 'eighth', x: rx, yOffset: yOff, hand })
+                    }
+                  }
+                }
+
+                if (curTs[1] === 4 && nominalBeats >= 2) {
+                  let b = firstBeat >= 1.35 && firstBeat < 1.85 ? 2 : 1
+                  while (b <= nominalBeats) {
+                    const covered = intervals.some(([s, e]) => s < b + 0.85 && e > b + 0.12)
+                    if (!covered) {
+                      let span = 1
+                      while (
+                        b + span <= nominalBeats &&
+                        !intervals.some(([s, e]) => s < b + span + 0.85 && e > b + span + 0.12)
+                      ) {
+                        span++
+                      }
+                      const halfBar = nominalBeats === 6 ? 4 : 3
+                      let rem = span
+                      let cursor = b
+                      while (rem > 0) {
+                        if (rem >= 2 && (cursor === 1 || cursor === halfBar)) {
+                          const rx = mStartX + innerPaddingLeft + ((cursor - 1) / nominalBeats) * usableMeasureWidth
+                          if (!checkBeat1Collision || !collidesLane(rx)) {
+                            rests.push({ beat: cursor, durationBeats: 2, kind: 'half', x: rx, yOffset: yOff, hand })
+                          }
+                          cursor += 2
+                          rem -= 2
+                        } else {
+                          const nearbyCol = columns.find((col) => Math.abs(col.beat - cursor) < 0.15)
+                          const rx = nearbyCol
+                            ? nearbyCol.x
+                            : mStartX + innerPaddingLeft + Math.min(0.9, (cursor - 1) / nominalBeats) * usableMeasureWidth
+                          if (!checkBeat1Collision || !collidesLane(rx)) {
+                            rests.push({ beat: cursor, durationBeats: 1, kind: 'quarter', x: rx, yOffset: yOff, hand })
+                          }
+                          cursor += 1
+                          rem -= 1
+                        }
+                      }
+                      b += span
+                    } else {
+                      b += 1
+                    }
+                  }
+                }
+              }
 
               if (notesInMeasure.length > 0) {
                 if (staffNotesAll.length === 0) {
@@ -1647,70 +1841,15 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                       hand,
                     })
                   }
-                } else {
-                  const firstBeat = Math.min(...staffNotesAll.map((n) => Math.max(1, n.beat || 1)))
-                  if (curTs[1] === 8 && firstBeat >= 2.75) {
-                    const rx = mStartX + innerPaddingLeft
-                    if (!hasCollisionAtX(rx)) {
-                      rests.push({ beat: 1, durationBeats: 2, kind: 'quarter', x: rx, hand })
-                    }
-                  } else if (curTs[1] === 8 && firstBeat >= 1.75) {
-                    const rx = mStartX + innerPaddingLeft
-                    if (!hasCollisionAtX(rx)) {
-                      rests.push({ beat: 1, durationBeats: 1, kind: 'eighth', x: rx, hand })
-                    }
-                  } else if (firstBeat >= 1.35 && firstBeat < 1.85) {
-                    const rx = mStartX + innerPaddingLeft
-                    if (!hasCollisionAtX(rx)) {
-                      rests.push({ beat: 1, durationBeats: 0.5, kind: 'eighth', x: rx, hand })
-                    }
-                  } else if (curTs[1] === 4 && nominalBeats >= 2) {
-                    const intervals = staffNotesAll.map((n) => {
-                      const bStart = Math.max(1, n.beat || 1)
-                      const bDur = resolveNoteRhythm(n, bStart).shape.beats / beatScaleFactor
-                      return [bStart, bStart + bDur] as [number, number]
-                    })
-
-                    let b = 1
-                    while (b <= nominalBeats) {
-                      const covered = intervals.some(([s, e]) => s < b + 0.85 && e > b + 0.12)
-                      if (!covered) {
-                        let span = 1
-                        while (
-                          b + span <= nominalBeats &&
-                          !intervals.some(([s, e]) => s < b + span + 0.85 && e > b + span + 0.12)
-                        ) {
-                          span++
-                        }
-                        const halfBar = nominalBeats === 6 ? 4 : 3
-                        let rem = span
-                        let cursor = b
-                        while (rem > 0) {
-                          if (rem >= 2 && (cursor === 1 || cursor === halfBar)) {
-                            const rx = mStartX + innerPaddingLeft + ((cursor - 1) / nominalBeats) * usableMeasureWidth
-                            if (!hasCollisionAtX(rx)) {
-                              rests.push({ beat: cursor, durationBeats: 2, kind: 'half', x: rx, hand })
-                            }
-                            cursor += 2
-                            rem -= 2
-                          } else {
-                            const nearbyCol = columns.find((col) => Math.abs(col.beat - cursor) < 0.15)
-                            const rx = nearbyCol
-                              ? nearbyCol.x
-                              : mStartX + innerPaddingLeft + Math.min(0.9, (cursor - 1) / nominalBeats) * usableMeasureWidth
-                            if (!hasCollisionAtX(rx)) {
-                              rests.push({ beat: cursor, durationBeats: 1, kind: 'quarter', x: rx, hand })
-                            }
-                            cursor += 1
-                            rem -= 1
-                          }
-                        }
-                        b += span
-                      } else {
-                        b += 1
-                      }
-                    }
+                } else if (hasRealSecondVoice) {
+                  // Polyphonic multi-voice measure (e.g. Ballade M.9-25 6/4!): emit Voice 2's own rests cleanly underneath Voice 1!
+                  // Skip spurious trailing rests if Voice 2 only contains a Beat-1 cross-barline tie resolution (e.g. Ballade M.33 cadenza).
+                  const v2NotesAll = voice2Clusters.flatMap((c) => c.notes.map((pn) => pn.note))
+                  if (v2NotesAll.length > 0 && !v2NotesAll.every((n) => n.isTieContinuation)) {
+                    emitRestsForLane(voice2Clusters, v2NotesAll, 12, false)
                   }
+                } else {
+                  emitRestsForLane(clusters, staffNotesAll, 0, true)
                 }
               }
 
@@ -1864,7 +2003,7 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
             return accoladeWidth
           }
 
-          const systemPedalBrackets: { x1: number; x2: number; startsHere: boolean; endsHere: boolean; isHalf: boolean }[] = []
+          const systemPedalBrackets: { x1: number; x2: number; startsHere: boolean; endsHere: boolean; isHalf: boolean; retakeStart?: boolean; retakeEnd?: boolean }[] = []
           if (piece.pedalEvents && piece.pedalEvents.length > 0) {
             for (const p of piece.pedalEvents) {
               const pEnd = p.startTime + Math.max(0.25, p.duration || 1.2)
@@ -1881,6 +2020,18 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                   endsHere,
                   isHalf: p.type === 'half' || (p.depth > 0 && p.depth <= 75),
                 })
+              }
+            }
+            // Merge touching/continuous pedal transitions with crisp ^ retake notches (just like Champagne Coast PDF!)
+            for (let i = 0; i + 1 < systemPedalBrackets.length; i++) {
+              const cur = systemPedalBrackets[i]
+              const nxt = systemPedalBrackets[i + 1]
+              if (cur.endsHere && nxt.startsHere && !cur.isHalf && !nxt.isHalf && Math.abs(nxt.x1 - cur.x2) <= 10) {
+                const mid = (cur.x2 + nxt.x1) * 0.5
+                cur.x2 = mid
+                cur.retakeEnd = true
+                nxt.x1 = mid
+                nxt.retakeStart = true
               }
             }
           }
@@ -2025,7 +2176,7 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                       <g opacity={data.isHandActive ? 1 : 0.28}>
                         {/* Rests (whole, half, quarter, eighth & sixteenth) */}
                         {data.rests.map((rest, rIdx) => (
-                          <g key={`rest-${hand}-${mNum}-${rIdx}`} transform={`translate(${rest.x}, ${midLineY})`}>
+                          <g key={`rest-${hand}-${mNum}-${rIdx}`} transform={`translate(${rest.x}, ${midLineY + (rest.yOffset || 0)}) scale(${rest.yOffset ? 0.86 : 1})`}>
                             {rest.kind === 'whole' && (
                               <rect x="-5.5" y={-LINE_SPACING} width="11" height="4.5" fill={inkColor} />
                             )}
@@ -2693,19 +2844,26 @@ export const SheetMusicView: React.FC<SheetMusicViewProps> = ({
                   )
                 })}
 
-                {/* Authentic Multi-Span Angled Pedal Brackets (Matches MuseScore / Henle / Test Drive PDF!) */}
+                {/* Authentic Multi-Span Angled Pedal Brackets & ^ Retake Notches */}
                 {systemPedalBrackets.map((pb, pIdx) => (
                   <g key={`ped-b-${system.systemIndex}-${pIdx}`}>
                     <path
                       d={
-                        `${pb.startsHere ? `M ${pb.x1} ${dynamicPedalY} L ${pb.x1} ${dynamicPedalY + 8}` : `M ${pb.x1} ${dynamicPedalY + 8}`}` +
-                        ` L ${pb.x2} ${dynamicPedalY + 8}` +
-                        `${pb.endsHere ? ` L ${pb.x2} ${dynamicPedalY}` : ''}`
+                        (pb.retakeStart
+                          ? `M ${pb.x1} ${dynamicPedalY + 1.5} L ${pb.x1 + 3.5} ${dynamicPedalY + 8}`
+                          : pb.startsHere
+                          ? `M ${pb.x1} ${dynamicPedalY} L ${pb.x1} ${dynamicPedalY + 8}`
+                          : `M ${pb.x1} ${dynamicPedalY + 8}`) +
+                        (pb.retakeEnd
+                          ? ` L ${pb.x2 - 3.5} ${dynamicPedalY + 8} L ${pb.x2} ${dynamicPedalY + 1.5}`
+                          : ` L ${pb.x2} ${dynamicPedalY + 8}` +
+                            (pb.endsHere ? ` L ${pb.x2} ${dynamicPedalY}` : ''))
                       }
                       fill="none"
                       stroke={pb.isHalf ? '#0ea5e9' : dimInkColor}
                       strokeWidth="1.15"
                       strokeDasharray={pb.isHalf ? '4 2' : undefined}
+                      strokeLinejoin="round"
                     />
                   </g>
                 ))}
